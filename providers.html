@@ -1511,6 +1511,9 @@
     .event-row { border:1px solid var(--slate-200); border-radius:var(--radius-sm); padding:10px; background:#fff; }
     .event-row strong { display:block; color:var(--navy); font-size:.9rem; }
     .event-row span { display:block; color:var(--slate-600); font-size:.82rem; margin-top:3px; }
+    .row-actions { margin-top:8px; }
+    .review-box { margin-top:10px; padding:12px; border:1px solid var(--slate-200); border-radius:var(--radius-md); background:var(--slate-100); }
+    .review-box .form-grid { margin-top:0; }
     @media (max-width: 620px) { .rpm-readiness-grid { grid-template-columns:1fr; } }
 
     /* ===== Record entry (ledger / clinical time / communication event) ===== */
@@ -1583,7 +1586,7 @@
   <div id="passwordGate" class="password-gate" role="dialog" aria-modal="true" aria-labelledby="passwordGateTitle">
     <div class="password-gate-card">
       <h2 id="passwordGateTitle">Prototype access</h2>
-      <p class="muted">Enter the prototype password. Synthetic data only. Required for access to AI Analytic Agent.</p>
+      <p class="muted">Enter the prototype password. Synthetic data only.</p>
       <form id="passwordGateForm" novalidate>
         <div class="field">
           <label for="passwordGateInput">Password</label>
@@ -1604,7 +1607,7 @@
       </div>
 
       <div class="topbar-actions">
-        <span class="prototype-badge">Provider Prototype v6</span>
+        <span class="prototype-badge">Provider Prototype v8</span>
       </div>
     </header>
 
@@ -2098,8 +2101,22 @@
       Model calls go through the same Cloudflare Worker, which holds the Groq key.
     */
     const LLM_API_ROOT = `${PROXY_ROOT}/llm`;
-    const LLM_DEFAULT_MODEL = "openai/gpt-oss-120b";
+    const LLM_DEFAULT_MODEL = "llama-3.3-70b-versatile";
     const LLM_MAX_OUTPUT_TOKENS = 3500;
+    const LLM_REDUCED_OUTPUT_TOKENS = 2200; /* retry size when a request is over the model's per-minute token limit */
+
+    /*
+      DEFAULTS FOR NEW RECORDS. The prototype runs on synthetic data, so new
+      communication events default to "Demo / Synthetic". Change this to
+      "Complete" once real, reviewed documentation is being entered.
+    */
+    const EVIDENCE_STATUS_DEFAULT = "Demo / Synthetic";
+    const LEDGER_FLAG_DEFAULT = "None";
+    const LEDGER_FLAG_FIELD = "Duplicate-Time / Conflict Flag";
+    const LEDGER_FLAG_OPTIONS = ["None", "Possible Overlap", "Multiple Service Attribution", "Needs Compliance Review"];
+    const EVIDENCE_STATUS_OPTIONS = ["Complete", "Incomplete", "Needs Review", "Demo / Synthetic"];
+    const ATTRIBUTION_OPTIONS = ["Unassigned", "RPM Candidate", "CCM Candidate", "Non-Billable", "Locked After Review"];
+    const AUDIT_LOG_FIELD = "Ledger Audit Log";
     const LLM_TIMEOUT_MS = 90000;
 
     /*
@@ -2609,6 +2626,8 @@
         rpmMinutes: Number(fields["Qualifying RPM Minutes"]) || 0,
         liveCommunication: Number(fields["Qualifying Live Communication"]) || 0,
         conflictFlag: normalizeSingleSelect(fields["Duplicate-Time / Conflict Flag"], "None"),
+        conflictFlagBlank: !normalizeSingleSelect(fields["Duplicate-Time / Conflict Flag"], ""),
+        auditLog: String(getFirstFieldValue(fields, "Ledger Audit Log", "")),
         deviceCandidate: getFirstFieldValue(fields, "Device Supply Candidate Code", ""),
         finalDeviceCode: normalizeSingleSelect(fields["Final Device Supply Code"], "None"),
         workflow: normalizeSingleSelect(fields["Billing Workflow Status"], "Not Ready"),
@@ -3511,7 +3530,7 @@
       const communicationEvidenceHtml = `
         <section class="drawer-section">
           <div class="drawer-section-head"><div><h3>Communication Evidence</h3><p>Completed live-interaction records linked to the current billing ledger.</p></div></div>
-          ${communicationEvents.length ? `<div class="event-list">${communicationEvents.map((event) => `<div class="event-row"><strong>${escapeHtml(event.modality || "Communication event")} · ${escapeHtml(event.outcome || "Outcome not recorded")}</strong><span>${escapeHtml(formatDateTime(event.eventDateTime))} · ${escapeHtml(String(event.duration))} minutes · qualifying: ${event.synchronous ? "Yes" : "No"}</span>${event.summary ? `<span>${escapeHtml(event.summary)}</span>` : ""}</div>`).join("")}</div>` : '<div class="empty-state">No Communication Events are linked to the current billing ledger.</div>'}
+          ${communicationEvents.length ? `<div class="event-list">${communicationEvents.map((event) => `<div class="event-row"><strong>${escapeHtml(event.modality || "Communication event")} · ${escapeHtml(event.outcome || "Outcome not recorded")}</strong><span>${escapeHtml(formatDateTime(event.eventDateTime))} · ${escapeHtml(String(event.duration))} minutes · qualifying: ${event.synchronous ? "Yes" : "No"} · evidence: ${escapeHtml(event.evidenceStatus || "not set")}</span>${event.summary ? `<span>${escapeHtml(event.summary)}</span>` : ""}<div class="row-actions"><button class="button button-secondary button-small review-event-button" data-record-id="${escapeHtml(event.recordId)}" type="button">Review evidence status</button></div><div class="review-slot" data-slot-for="${escapeHtml(event.recordId)}"></div></div>`).join("")}</div>` : '<div class="empty-state">No Communication Events are linked to the current billing ledger.</div>'}
         </section>
       `;
 
@@ -3741,6 +3760,7 @@
       wireEntryControls();
       wireAgentControls();
       wireEngineControls();
+      wireReviewControls();
 
       const editToggle = document.getElementById("toggleEditPatientButton");
       const editForm = document.getElementById("editPatientForm");
@@ -4632,6 +4652,7 @@
         "Setup & Education Completed": isChecked("efSetup"),
         "Verified Device Data Source": isChecked("efDeviceSource"),
         "99453 Previously Billed / Not Applicable": isChecked("ef99453"),
+        [LEDGER_FLAG_FIELD]: LEDGER_FLAG_DEFAULT,
         "Qualifying Device Days": deviceDays,
         "Manual Entry Days": manualDays
       };
@@ -4699,7 +4720,7 @@
             <div>
               ${escapeHtml(formatDateTime(entry.start))} – ${escapeHtml(formatDateTime(entry.end))}
               · ${escapeHtml(entry.staffUser || "staff not recorded")}
-              · ${entry.patientIds.includes(patientId) ? "same patient" : "same staff member"}
+              · ${entry.patientIds.includes(patientId) ? "same patient" : "same staff member, another patient"}
             </div>`
         )
         .join("");
@@ -4944,7 +4965,7 @@
 
     function renderCommForm() {
       const sourceDefault = "";
-      const evidenceDefault = "";
+      const evidenceDefault = EVIDENCE_STATUS_DEFAULT;
       const tlAttributionDefault = "";
       const tlFamilyDefault = defaultChoice(TABLES.clinicalTimeLogs, "Service Family", ["RPM"]);
 
@@ -5272,6 +5293,8 @@
               </span>
               ${entry.summary ? `<span>${escapeHtml(entry.summary)}</span>` : ""}
               ${entry.conflict ? `<span>Conflict flag: ${escapeHtml(entry.conflict)}</span>` : ""}
+              <div class="row-actions"><button class="button button-secondary button-small review-time-button" data-record-id="${escapeHtml(entry.recordId)}" type="button">Review entry</button></div>
+              <div class="review-slot" data-slot-for="${escapeHtml(entry.recordId)}"></div>
             </div>`
         )
         .join("");
@@ -5980,6 +6003,11 @@ state.selectedProvider = null;
       }
 
       const missing = missingEngineFields() || [];
+
+      if (auditFieldMissing()) {
+        missing.push({ tableName: TABLES.billingLedgers, spec: LONG_FIELD(AUDIT_LOG_FIELD) });
+      }
+
       const created = [];
       const failed = [];
 
@@ -6034,6 +6062,15 @@ state.selectedProvider = null;
 
       const normalized = engineToNormalized(prepared);
       const fields = RPM_ENGINE.toLedgerFields(normalized.engineRaw, names);
+
+      if (normalized.blocking.length) {
+        fields[names.blockingReasons] = normalized.blocking.join("\n");
+      }
+
+      const heldNotes = prepared.notes?.held || [];
+      if (heldNotes.length) {
+        fields[names.gapSummary] = [fields[names.gapSummary], ...heldNotes].filter(Boolean).join("\n");
+      }
 
       fields[names.thresholdCandidates] = normalized.candidatesText;
       fields[names.calculatedAddOnUnits] = normalized.addOn.units;
@@ -6152,6 +6189,10 @@ state.selectedProvider = null;
     }
 
     function engineReadinessHtml(ledger) {
+      return engineReadinessCoreHtml(ledger) + ledgerReviewHtml(ledger);
+    }
+
+    function engineReadinessCoreHtml(ledger) {
       const head = `
         <div class="drawer-section-head">
           <div>
@@ -6234,6 +6275,370 @@ state.selectedProvider = null;
           </p>
           ${missingHtml}${recalcButton}
         </section>`;
+    }
+
+
+    /* ================================================================
+       LEDGER REVIEW + ENTRY REVIEW
+       Change the ledger's evidence attestations / conflict flag, a time
+       entry's attribution, performer or times, or a communication event's
+       evidence status, inside the app. Every change needs a named person and
+       a reason, is appended to the ledger's audit log, and (when readiness was
+       calculated before) triggers a recalculation. Locked while the patient's
+       internal workflow is Billed.
+       ================================================================ */
+
+    function yesNo(value) {
+      return value ? "Yes" : "No";
+    }
+
+    function toLocalInputValue(value) {
+      const date = parseLocalDateTime(value);
+      if (!date) return "";
+      return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+    }
+
+    function isBilledLocked() {
+      return state.selectedPatient?.billingWorkflow === "Billed";
+    }
+
+    function auditFieldMissing() {
+      const known = schemaFieldNames(TABLES.billingLedgers);
+      return Boolean(known) && !known.has(AUDIT_LOG_FIELD);
+    }
+
+    function reviewFrozen() {
+      return isBilledLocked() || auditFieldMissing();
+    }
+
+    function choicesOrDefault(tableName, fieldName, fallback) {
+      const choices = getChoices(tableName, fieldName);
+      return choices.length ? choices : fallback;
+    }
+
+    function auditLine(by, changes, reason) {
+      return `${new Date().toISOString()} · ${by} · ${changes.join("; ")} · Reason: ${reason}`;
+    }
+
+    function appendAudit(existing, line) {
+      return [String(existing || "").trim(), line].filter(Boolean).join("\n");
+    }
+
+    function ledgerReviewHtml(ledger) {
+      if (!ledger) return "";
+
+      const locked = isBilledLocked();
+      const auditMissing = auditFieldMissing();
+      const flagChoices = choicesOrDefault(TABLES.billingLedgers, LEDGER_FLAG_FIELD, LEDGER_FLAG_OPTIONS);
+      const flagValue = ledger.conflictFlag || "None";
+      const recent = String(ledger.auditLog || "").split("\n").map((line) => line.trim()).filter(Boolean).slice(-4).reverse();
+
+      return `
+        <section class="drawer-section" id="ledgerReviewSection">
+          <div class="drawer-section-head">
+            <div>
+              <h3>Ledger review</h3>
+              <p>Correct the evidence attestations or the conflict flag after the ledger exists. Each change needs your name and a reason, is written to the ledger's audit log, and readiness is recalculated.</p>
+            </div>
+          </div>
+          ${locked ? '<div class="notice"><span class="notice-icon">🔒</span><span>This patient\'s workflow is Billed, so ledger and entry edits are locked. Use Reopen Review under Internal Billing Workflow to make a noted correction.</span></div>' : ""}
+          ${auditMissing ? '<div class="notice"><span class="notice-icon">ⓘ</span><span>The ledger audit-log field does not exist yet, so edits are turned off.<div style="margin-top:8px;"><button id="createAuditFieldButton" class="button button-secondary button-small" type="button">Create missing fields</button></div></span></div>' : ""}
+          ${checkRowHtml("lrConsent", "Consent verified", "Documented patient RPM consent exists.", ledger.consentVerified)}
+          ${checkRowHtml("lrOrder", "Order / medical necessity reviewed", "A valid RPM order is on file.", ledger.orderReviewed)}
+          ${checkRowHtml("lrSetup", "Setup &amp; education completed", "Device setup and patient education are documented.", ledger.setupCompleted)}
+          ${checkRowHtml("lrDevice", "Verified device data source", "Required for device-supply code candidacy.", ledger.verifiedDeviceSource)}
+          <div class="form-grid" style="margin-top:12px;">
+            <div class="field full">
+              <label for="lrFlag">Duplicate-time / conflict flag</label>
+              <select id="lrFlag">
+                ${flagChoices.map((choice) => `<option value="${escapeHtml(choice)}" ${choice === flagValue ? "selected" : ""}>${escapeHtml(choice)}</option>`).join("")}
+              </select>
+              <p class="small" style="margin:7px 0 0;">${ledger.conflictFlagBlank ? "Currently blank. Saving writes the value shown." : "Any value other than None blocks treatment-management billing until it is cleared."}</p>
+            </div>
+            <div class="field">
+              <label for="lrBy">Changed by <span class="required-star">*</span></label>
+              <input id="lrBy" type="text" maxlength="80" value="${escapeHtml(rememberedStaffUser())}" />
+            </div>
+            <div class="field full">
+              <label for="lrReason">Reason for change <span class="required-star">*</span></label>
+              <textarea id="lrReason" maxlength="500" placeholder="For example: setup and education completed by phone on Oct 8"></textarea>
+            </div>
+          </div>
+          <div id="lrStatus" class="status-message" role="alert"></div>
+          <div class="button-row"><button id="lrSaveButton" class="button button-primary button-small" type="button">Save ledger changes</button></div>
+          ${recent.length ? `<p class="small" style="margin-top:12px;"><strong>Recent audit entries</strong></p><ul class="billing-evidence-list">${recent.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>` : ""}
+        </section>`;
+    }
+
+    function wireReviewControls() {
+      const frozen = reviewFrozen();
+
+      document.querySelectorAll("#ledgerReviewSection input, #ledgerReviewSection select, #ledgerReviewSection textarea, #lrSaveButton").forEach((node) => {
+        node.disabled = frozen;
+      });
+
+      document.querySelectorAll(".review-time-button, .review-event-button").forEach((node) => {
+        node.disabled = frozen;
+      });
+
+      document.getElementById("lrSaveButton")?.addEventListener("click", (event) => saveLedgerReview(event.currentTarget));
+      document.getElementById("createAuditFieldButton")?.addEventListener("click", (event) => handleCreateEngineFields(event.currentTarget));
+      document.querySelectorAll(".review-time-button").forEach((node) => node.addEventListener("click", () => openTimeReview(node.dataset.recordId)));
+      document.querySelectorAll(".review-event-button").forEach((node) => node.addEventListener("click", () => openEventReview(node.dataset.recordId)));
+    }
+
+    async function saveLedgerReview(button) {
+      const ledger = state.patientDetail?.activeLedger;
+      const status = document.getElementById("lrStatus");
+
+      if (!ledger) return;
+      if (reviewFrozen()) return setStatus(status, "Ledger edits are locked right now.", "error");
+
+      const fields = {};
+      const changes = [];
+
+      const checks = [
+        ["lrConsent", "Consent Verified", ledger.consentVerified],
+        ["lrOrder", "Order / Medical Necessity Reviewed", ledger.orderReviewed],
+        ["lrSetup", "Setup & Education Completed", ledger.setupCompleted],
+        ["lrDevice", "Verified Device Data Source", ledger.verifiedDeviceSource]
+      ];
+
+      for (const [id, name, current] of checks) {
+        const next = isChecked(id);
+        if (next !== current) {
+          fields[name] = next;
+          changes.push(`${name}: ${yesNo(current)} → ${yesNo(next)}`);
+        }
+      }
+
+      const nextFlag = val("lrFlag");
+      if (nextFlag && (nextFlag !== ledger.conflictFlag || ledger.conflictFlagBlank)) {
+        fields[LEDGER_FLAG_FIELD] = nextFlag;
+        changes.push(`Conflict flag: ${ledger.conflictFlagBlank ? "(blank)" : ledger.conflictFlag} → ${nextFlag}`);
+      }
+
+      const by = val("lrBy").trim();
+      const reason = val("lrReason").trim();
+
+      if (!changes.length) return setStatus(status, "Nothing has changed.", "error");
+      if (!by) return setStatus(status, "Enter who is making this change.", "error");
+      if (reason.length < 5) return setStatus(status, "Enter a short reason for the change.", "error");
+
+      fields[AUDIT_LOG_FIELD] = appendAudit(ledger.auditLog, auditLine(by, changes, reason));
+      rememberStaffUser(by);
+      setButtonLoading(button, true, "Saving…");
+
+      try {
+        await apiRequest(recordUrl(TABLES.billingLedgers, ledger.recordId), { method: "PATCH", body: JSON.stringify({ fields }) });
+        await refreshPatientDetail(ledger.recordId, { type: "success", message: "Ledger updated and logged." });
+      } catch (error) {
+        setStatus(status, `Could not save the ledger changes. ${error.message || ""}`, "error");
+        setButtonLoading(button, false);
+      }
+    }
+
+    function reviewSlotFor(recordId) {
+      return [...document.querySelectorAll(".review-slot")].find((node) => node.dataset.slotFor === recordId) || null;
+    }
+
+    function closeReviewSlots() {
+      document.querySelectorAll(".review-slot").forEach((node) => {
+        node.innerHTML = "";
+      });
+    }
+
+    function selectOptionsHtml(choices, current, blankLabel) {
+      const list = current && !choices.includes(current) ? [current, ...choices] : choices;
+      return `<option value="">${escapeHtml(blankLabel)}</option>` + list.map((choice) => `<option value="${escapeHtml(choice)}" ${choice === current ? "selected" : ""}>${escapeHtml(choice)}</option>`).join("");
+    }
+
+    function reviewCommonFieldsHtml() {
+      return `
+        <div class="field">
+          <label for="rvBy">Changed by <span class="required-star">*</span></label>
+          <input id="rvBy" type="text" maxlength="80" value="${escapeHtml(rememberedStaffUser())}" />
+        </div>
+        <div class="field full">
+          <label for="rvReason">Reason for change <span class="required-star">*</span></label>
+          <textarea id="rvReason" maxlength="500"></textarea>
+        </div>`;
+    }
+
+    function reviewButtonsHtml() {
+      return `
+        <div id="rvStatus" class="status-message" role="alert"></div>
+        <div class="button-row">
+          <button id="rvSave" class="button button-primary button-small" type="button">Save and log</button>
+          <button id="rvCancel" class="button button-secondary button-small" type="button">Cancel</button>
+        </div>`;
+    }
+
+    function openTimeReview(recordId) {
+      const detail = state.patientDetail;
+      const entry = detail?.allTimeLogs.find((item) => item.recordId === recordId);
+      closeReviewSlots();
+      const slot = reviewSlotFor(recordId);
+      if (!entry || !slot) return;
+
+      if (entry.attribution === "Locked After Review") {
+        slot.innerHTML = '<div class="review-box small">This entry is Locked After Review and cannot be changed here.</div>';
+        return;
+      }
+
+      const attribution = choicesOrDefault(TABLES.clinicalTimeLogs, "Time Attribution Status", ATTRIBUTION_OPTIONS);
+
+      slot.innerHTML = `
+        <div class="review-box">
+          <div class="form-grid">
+            <div class="field"><label for="rvAttribution">Time attribution</label><select id="rvAttribution">${selectOptionsHtml(attribution, entry.attribution, "— not set —")}</select></div>
+            <div class="field"><label for="rvStaff">Performed by</label><input id="rvStaff" type="text" maxlength="120" value="${escapeHtml(entry.staffUser)}" /></div>
+            <div class="field"><label for="rvStart">Start</label><input id="rvStart" type="datetime-local" value="${escapeHtml(toLocalInputValue(entry.start))}" /></div>
+            <div class="field"><label for="rvEnd">End</label><input id="rvEnd" type="datetime-local" value="${escapeHtml(toLocalInputValue(entry.end))}" /></div>
+            ${reviewCommonFieldsHtml()}
+          </div>
+          ${reviewButtonsHtml()}
+        </div>`;
+
+      document.getElementById("rvCancel").addEventListener("click", closeReviewSlots);
+      document.getElementById("rvSave").addEventListener("click", (event) => saveTimeReview(entry, event.currentTarget));
+    }
+
+    function openEventReview(recordId) {
+      const detail = state.patientDetail;
+      const event = detail?.allCommunicationEvents.find((item) => item.recordId === recordId);
+      closeReviewSlots();
+      const slot = reviewSlotFor(recordId);
+      if (!event || !slot) return;
+
+      const choices = choicesOrDefault(TABLES.communicationEvents, "Evidence Status", EVIDENCE_STATUS_OPTIONS);
+
+      slot.innerHTML = `
+        <div class="review-box">
+          <div class="form-grid">
+            <div class="field full"><label for="rvEvidence">Evidence status</label><select id="rvEvidence">${selectOptionsHtml(choices, event.evidenceStatus, "— not set —")}</select>
+              <p class="small" style="margin:7px 0 0;">Only Complete or Demo / Synthetic lets a live contact count toward treatment management.</p></div>
+            ${reviewCommonFieldsHtml()}
+          </div>
+          ${reviewButtonsHtml()}
+        </div>`;
+
+      document.getElementById("rvCancel").addEventListener("click", closeReviewSlots);
+      document.getElementById("rvSave").addEventListener("click", (clickEvent) => saveEventReview(event, clickEvent.currentTarget));
+    }
+
+    async function writeReviewAudit(ledger, line) {
+      await apiRequest(recordUrl(TABLES.billingLedgers, ledger.recordId), {
+        method: "PATCH",
+        body: JSON.stringify({ fields: { [AUDIT_LOG_FIELD]: appendAudit(ledger.auditLog, line) } })
+      });
+    }
+
+    async function saveTimeReview(entry, button) {
+      const ledger = state.patientDetail?.activeLedger;
+      const status = document.getElementById("rvStatus");
+      if (!ledger) return;
+      if (reviewFrozen()) return setStatus(status, "Edits are locked right now.", "error");
+
+      const fields = {};
+      const changes = [];
+
+      const attribution = val("rvAttribution");
+      if (attribution !== (entry.attribution || "")) {
+        fields["Time Attribution Status"] = attribution || null;
+        changes.push(`Attribution: ${entry.attribution || "(blank)"} → ${attribution || "(blank)"}`);
+      }
+
+      const staff = val("rvStaff").trim();
+      if (staff !== entry.staffUser) {
+        fields["Staff User"] = staff;
+        changes.push(`Performed by: ${entry.staffUser || "(blank)"} → ${staff || "(blank)"}`);
+      }
+
+      const start = parseLocalDateTime(val("rvStart"));
+      const end = parseLocalDateTime(val("rvEnd"));
+      const oldStart = parseLocalDateTime(entry.start);
+      const oldEnd = parseLocalDateTime(entry.end);
+      const startChanged = start && (!oldStart || Math.abs(start - oldStart) >= 60000);
+      const endChanged = end && (!oldEnd || Math.abs(end - oldEnd) >= 60000);
+
+      if (startChanged || endChanged) {
+        const problem = validateWindow({ ledger, start, end });
+        if (problem) return setStatus(status, problem, "error");
+      }
+
+      if (startChanged) {
+        fields["Start Time"] = start.toISOString();
+        changes.push(`Start: ${localStamp(entry.start) || "(blank)"} → ${localStamp(start.toISOString())}`);
+      }
+
+      if (endChanged) {
+        fields["End Time"] = end.toISOString();
+        changes.push(`End: ${localStamp(entry.end) || "(blank)"} → ${localStamp(end.toISOString())}`);
+      }
+
+      const by = val("rvBy").trim();
+      const reason = val("rvReason").trim();
+
+      if (!changes.length) return setStatus(status, "Nothing has changed.", "error");
+      if (!by) return setStatus(status, "Enter who is making this change.", "error");
+      if (reason.length < 5) return setStatus(status, "Enter a short reason for the change.", "error");
+
+      rememberStaffUser(by);
+      setButtonLoading(button, true, "Saving…");
+
+      const label = `Time entry ${localStamp(entry.start)} (${entry.staffUser || "staff not recorded"})`;
+      let savedRecord = false;
+
+      try {
+        await apiRequest(recordUrl(TABLES.clinicalTimeLogs, entry.recordId), { method: "PATCH", body: JSON.stringify({ fields }) });
+        savedRecord = true;
+        await writeReviewAudit(ledger, auditLine(by, [`${label}: ${changes.join(", ")}`], reason));
+        await refreshPatientDetail(ledger.recordId, { type: "success", message: "Time entry updated and logged." });
+      } catch (error) {
+        const message = savedRecord
+          ? `The entry was changed but the audit note could not be written. ${error.message || ""}`
+          : `Could not save the entry. ${error.message || ""}`;
+        setStatus(status, message, "error");
+        setButtonLoading(button, false);
+      }
+    }
+
+    async function saveEventReview(event, button) {
+      const ledger = state.patientDetail?.activeLedger;
+      const status = document.getElementById("rvStatus");
+      if (!ledger) return;
+      if (reviewFrozen()) return setStatus(status, "Edits are locked right now.", "error");
+
+      const next = val("rvEvidence");
+      const by = val("rvBy").trim();
+      const reason = val("rvReason").trim();
+
+      if (next === (event.evidenceStatus || "")) return setStatus(status, "Nothing has changed.", "error");
+      if (!by) return setStatus(status, "Enter who is making this change.", "error");
+      if (reason.length < 5) return setStatus(status, "Enter a short reason for the change.", "error");
+
+      rememberStaffUser(by);
+      setButtonLoading(button, true, "Saving…");
+
+      const label = `Communication event ${localStamp(event.eventDateTime)} (${event.modality || "modality not set"})`;
+      let savedRecord = false;
+
+      try {
+        await apiRequest(recordUrl(TABLES.communicationEvents, event.recordId), {
+          method: "PATCH",
+          body: JSON.stringify({ fields: { "Evidence Status": next || null } })
+        });
+        savedRecord = true;
+        await writeReviewAudit(ledger, auditLine(by, [`${label}: Evidence status: ${event.evidenceStatus || "(blank)"} → ${next || "(blank)"}`], reason));
+        await refreshPatientDetail(ledger.recordId, { type: "success", message: "Communication event updated and logged." });
+      } catch (error) {
+        const message = savedRecord
+          ? `The event was changed but the audit note could not be written. ${error.message || ""}`
+          : `Could not save the event. ${error.message || ""}`;
+        setStatus(status, message, "error");
+        setButtonLoading(button, false);
+      }
     }
 
     /* ================================================================
@@ -6582,6 +6987,7 @@ The packet includes "computed_facts" calculated by trusted application code from
       });
 
       /* ----- time entries ----- */
+      const logLabels = new Map();
       const entryFacts = [];
       const intervals = [];
       let documentedSum = 0;
@@ -6594,6 +7000,7 @@ The packet includes "computed_facts" calculated by trusted application code from
         const hasInterval = Boolean(start && end && end > start);
         const minutes = hasInterval ? Math.round((end - start) / 60000) : log.duration;
         documentedSum += log.duration > 0 ? log.duration : 0;
+        logLabels.set(log.alias, `${log.alias} (${localStamp(log.start)} to ${localStamp(log.end)}, ${log.staffUser || "staff not recorded"})`);
 
         const exclude = (text) => {
           status = "excluded";
@@ -6684,7 +7091,11 @@ The packet includes "computed_facts" calculated by trusted application code from
           status = "not_live";
         } else if (!evidenceOk) {
           status = "review";
-          reasons.push(`Evidence status is "${event.evidenceStatus || "blank"}".`);
+          reasons.push(
+            event.evidenceStatus
+              ? `Evidence Status is "${event.evidenceStatus}", which is not accepted as validated evidence.`
+              : "Evidence Status is blank, so this live contact is held for review and not counted. Set it to Complete or Demo / Synthetic."
+          );
         }
 
         eventFacts.push({
@@ -6829,7 +7240,23 @@ The packet includes "computed_facts" calculated by trusted application code from
         unresolvedConflicts: { setup: 0, deviceSupply: 0, management: unresolvedManagement }
       };
 
-      return { packet, facts, evidence, aliasMap, validIds: new Set(Object.keys(aliasMap)) };
+      /* Plain-language notes for the report and the stored gap summary. */
+      const conflictNotes = [];
+      if (overlapPairs.length) {
+        conflictNotes.push(
+          `Overlapping eligible time entries: ${overlapPairs.map(([a, b]) => `${logLabels.get(a) || a} overlaps ${logLabels.get(b) || b}`).join("; ")}.`
+        );
+      }
+      if (ledgerConflict) {
+        conflictNotes.push(`The ledger's Duplicate-Time / Conflict Flag is set to "${ledgerConflict}". Clear it under Ledger review once it has been reviewed.`);
+      }
+
+      const heldNotes = [
+        ...entryFacts.filter((entry) => entry.status === "review").map((entry) => `Held ${logLabels.get(entry.id) || entry.id}: ${entry.reasons.join(" ")}`),
+        ...eventFacts.filter((entry) => entry.status === "review").map((entry) => `Held ${entry.id}: ${entry.reasons.join(" ")}`)
+      ];
+
+      return { packet, facts, evidence, aliasMap, validIds: new Set(Object.keys(aliasMap)), notes: { conflict: conflictNotes, held: heldNotes } };
     }
 
     /* ---------- demo reimbursement ---------- */
@@ -6893,6 +7320,13 @@ The packet includes "computed_facts" calculated by trusted application code from
         }
       }
 
+      const heldNotes = prepared.notes?.held || [];
+      for (const line of heldNotes) if (!flags.includes(line)) flags.push(line);
+
+      const blockingLines = result.blockingReasons.length
+        ? [...result.blockingReasons, ...(prepared.notes?.conflict || [])]
+        : result.blockingReasons;
+
       const facts = prepared.facts;
       const excluded = facts.time_log_screening.filter((entry) => entry.status !== "eligible");
 
@@ -6955,7 +7389,7 @@ The packet includes "computed_facts" calculated by trusted application code from
           units: addOnUnits,
           detail: `Calculated ${result.management.addOnUnitsCalculated} unit(s); no payer limit configured.`
         },
-        blocking: result.blockingReasons,
+        blocking: blockingLines,
         flags,
         meta: {
           model: `Rules ${result.rulesVersion}`,
@@ -7004,10 +7438,12 @@ The packet includes "computed_facts" calculated by trusted application code from
     }
 
     async function callLlm({ system, user, model, onWait }) {
+      let maxTokens = LLM_MAX_OUTPUT_TOKENS;
+
       const makeBody = (jsonMode) => JSON.stringify({
         model,
         temperature: 0,
-        max_tokens: LLM_MAX_OUTPUT_TOKENS,
+        max_tokens: maxTokens,
         ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
         messages: [
           { role: "system", content: system },
@@ -7059,6 +7495,13 @@ The packet includes "computed_facts" calculated by trusted application code from
 
         const message = payload?.error?.message || `Model API returned HTTP ${response.status}.`;
 
+        const tooLarge = response.status === 413 || /request too large/i.test(message);
+
+        if (tooLarge && maxTokens > LLM_REDUCED_OUTPUT_TOKENS) {
+          maxTokens = LLM_REDUCED_OUTPUT_TOKENS;
+          continue;
+        }
+
         if (response.status === 429 && attempts <= 3) {
           const delay = retryDelayMs(response, message);
           if (onWait) onWait(Math.round(delay / 1000));
@@ -7071,7 +7514,11 @@ The packet includes "computed_facts" calculated by trusted application code from
           continue;
         }
 
-        throw new Error(message);
+        throw new Error(
+          tooLarge
+            ? `${message} The evidence plus instructions are larger than this model's per-minute token limit. Choose a model with a higher limit (for example llama-3.3-70b-versatile), wait a minute, or shorten the policy text.`
+            : message
+        );
       }
     }
 
@@ -7252,7 +7699,7 @@ The packet includes "computed_facts" calculated by trusted application code from
     async function runLlmMode(mode, prepared, agent) {
       const packet = mode === "B" ? { ...prepared.packet, computed_facts: prepared.facts } : prepared.packet;
       const system = buildAgentSystemPrompt(mode, agent.texts);
-      const user = JSON.stringify(packet);
+      const user = JSON.stringify(packet, (key, value) => (value === null || value === "" ? undefined : value));
       agent.requests[mode] = { system, user, model: agent.model };
 
       const reply = await callLlm({
