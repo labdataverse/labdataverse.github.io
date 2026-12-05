@@ -4868,6 +4868,25 @@
       for (const id of ["efStart", "efEnd", "efStaffUser"]) {
         document.getElementById(id).addEventListener("input", resetOverlapWarning);
       }
+
+      /*
+        Convenience: once a start time is chosen, the end time defaults to the
+        same date and time so only the minutes need adjusting. If the user has
+        edited the end time themselves, later start changes leave it alone.
+      */
+      let endEditedByUser = false;
+      const startInput = document.getElementById("efStart");
+      const endInput = document.getElementById("efEnd");
+
+      endInput.addEventListener("input", () => {
+        endEditedByUser = true;
+      });
+
+      startInput.addEventListener("input", () => {
+        if (startInput.value && (!endEditedByUser || !endInput.value)) {
+          endInput.value = startInput.value;
+        }
+      });
     }
 
     async function handleTimeSubmit(event) {
