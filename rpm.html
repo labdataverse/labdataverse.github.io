@@ -1366,6 +1366,48 @@
         max-width: 100%;
       }
     }
+
+    /* ================================================================
+       MULTI-METRIC PICKER (v2)
+       ================================================================ */
+    .metric-picker { margin-bottom: 20px; }
+    .metric-chips {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 10px;
+    }
+    .metric-chip {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 12px 13px;
+      color: var(--navy);
+      text-align: left;
+      border: 1px solid var(--slate-300);
+      border-radius: var(--radius-md);
+      background: white;
+      transition: border-color 150ms ease, box-shadow 150ms ease;
+    }
+    .metric-chip.active {
+      border-color: var(--blue);
+      background: var(--blue-soft);
+      box-shadow: 0 0 0 3px rgba(25, 118, 210, 0.13);
+    }
+    .metric-chip-name { font-size: 0.92rem; font-weight: 850; }
+    .metric-chip-goal { color: var(--slate-600); font-size: 0.76rem; }
+    .metric-chip-status { color: var(--amber); font-size: 0.72rem; font-weight: 800; }
+    .metric-chip.done .metric-chip-status { color: var(--green); }
+    .metric-tag {
+      display: inline-block;
+      margin-right: 6px;
+      padding: 2px 8px;
+      color: var(--blue-dark);
+      font-size: 0.68rem;
+      font-weight: 800;
+      vertical-align: middle;
+      border-radius: 999px;
+      background: var(--blue-soft);
+    }
 </style>
 
 </head>
@@ -1377,7 +1419,7 @@
         <div class="brand-mark">♥</div>
      <span>RPM Health Rewards <br>LabDataverse LLC</span><img src="icons/191.png" style="width: 35px; height: 35px;" alt="AI">
       </div>
-      <span class="prototype-badge">Patient Prototype</span>
+      <span class="prototype-badge">Patient Prototype v3</span>
     </header>
 
     <section
@@ -1470,9 +1512,7 @@
           <div class="notice">
             <span class="notice-icon">⚠</span>
             <span>
-              <strong>Prototype only:</strong> this direct Airtable connection exposes
-              a browser-accessible credential. Use synthetic test data only and replace
-              this approach with a secure server-side proxy before real-world use.
+              <strong>Prototype only:</strong> use synthetic test data only. Your PIN is checked by the clinic’s secure service, and this page holds no database credentials.
             </span>
           </div>
         </div>
@@ -1523,6 +1563,11 @@
 
       <article class="card section">
         <div class="card-body">
+          <section id="metricPicker" class="metric-picker hidden" aria-label="Choose a measurement">
+            <div class="eyebrow">Your measurements</div>
+            <div id="metricChips" class="metric-chips" role="tablist"></div>
+          </section>
+
           <div class="eyebrow">Today’s submission</div>
           <h2>Log your <span id="metricTypeTitle">reading</span></h2>
           <p id="metricInstruction" class="muted">
@@ -1716,7 +1761,7 @@
       <section class="section">
         <div class="section-title">
           <h2>Recent readings</h2>
-          <span>Last 10 submissions</span>
+          <span>Most recent submissions</span>
         </div>
 
         <div id="vitalsHistory">
@@ -1771,18 +1816,18 @@
   <script>
     "use strict";
 
-    const AIRTABLE_BASE_ID = "appBC8CtqSxAfQhSt";
-    const AIRTABLE_PAT = "patJ3q6pem42aW1Vw.026ff4a06a3a34ad35e7c64f07690e4292aa7a987809045fa5c34752da0c2a06";
-
-    const TABLES = {
-      patients: "Patients",
-      vitals: "Vitals Log",
-      wallet: "Rewards Wallet",
-      providers: "Providers"
-    };
+    /* No database credentials live in this file. Sign-in, readings, rewards and
+       history all go through the clinic's proxy, which holds the Airtable token,
+       checks the PIN, and only ever returns or writes the signed-in patient's data. */
+    const PROXY_ROOT = "https://groq-proxy.krmechl.workers.dev";
+    const PATIENT_API = `${PROXY_ROOT}/patient`;
 
     const REWARD_AMOUNT = 5.00;
-    const MAX_HISTORY_RECORDS = 10;
+    const MAX_HISTORY_RECORDS = 20;
+
+    /* The proxy evaluates each reading, records its source (Manual Entry or
+       Simulated Device) and enforces one reward per metric per day. The values
+       below are display-only. */
 
     const REWARD_CONFIG = {
       "Blood Pressure": {
@@ -1833,7 +1878,10 @@
 
     const state = {
       patient: null,
-      submittedPin: "",
+      metrics: [],
+      activeMetricKey: "",
+      deviceByMetric: {},
+      token: "",
       vitals: [],
       rewards: [],
       readingSource: "Patient-entered manual reading",
@@ -1906,35 +1954,52 @@
       walletTotal: document.getElementById("walletTotal"),
       walletHistory: document.getElementById("walletHistory"),
       vitalsHistory: document.getElementById("vitalsHistory"),
-      refreshButton: document.getElementById("refreshButton")
+      refreshButton: document.getElementById("refreshButton"),
+      metricPicker: document.getElementById("metricPicker"),
+      metricChips: document.getElementById("metricChips")
 
 
 
     };
 
-    function tableUrl(tableName) {
-      return `https://api.airtable.com/v0/${AIRTABLE_BASE_ID}/${encodeURIComponent(tableName)}`;
-    }
+    async function patientApi(path, options = {}) {
+      let response;
 
-    function airtableHeaders() {
-      return {
-        Authorization: `Bearer ${AIRTABLE_PAT}`,
-        "Content-Type": "application/json"
-      };
-    }
+      try {
+        response = await fetch(`${PATIENT_API}${path}`, {
+          ...options,
+          headers: {
+            "Content-Type": "application/json",
+            ...(state.token ? { Authorization: `Bearer ${state.token}` } : {}),
+            ...(options.headers || {})
+          }
+        });
+      } catch {
+        throw new Error("Could not reach the RPM service. Check your connection and try again.");
+      }
 
-    function isPatConfigured() {
-      return (
-        AIRTABLE_PAT &&
-        AIRTABLE_PAT !== "PASTE_YOUR_AIRTABLE_PAT_HERE" &&
-        AIRTABLE_PAT.startsWith("pat")
-      );
-    }
+      let body = null;
 
-    function escapeAirtableFormulaString(value) {
-      return String(value)
-        .replace(/\\/g, "\\\\")
-        .replace(/'/g, "\\'");
+      try {
+        body = await response.json();
+      } catch {
+        body = null;
+      }
+
+      if (!response.ok) {
+        const raw = body?.error?.message || body?.error;
+        const error = new Error(typeof raw === "string" && raw ? raw : `Request failed (${response.status}).`);
+        error.status = response.status;
+
+        if (response.status === 401 && state.token) {
+          signOut();
+          setStatus(elements.pinStatus, "Your session expired. Please sign in again.", "info");
+        }
+
+        throw error;
+      }
+
+      return body;
     }
 
     function getFirstFieldValue(fields, fieldName, fallback = "") {
@@ -2023,86 +2088,109 @@
       });
     }
 
-    async function airtableRequest(url, options = {}) {
-      const response = await fetch(url, {
-        ...options,
-        headers: {
-          ...airtableHeaders(),
-          ...(options.headers || {})
+    /* ================================================================
+       MULTI-METRIC SUPPORT (v2)
+       A patient may have several rows in "Monitored Metrics". If the table
+       is absent or has no active row for the patient, the single metric on
+       the Patients record is used, exactly as before.
+       ================================================================ */
+
+    function currentMetric() {
+      return state.metrics.find((m) => m.key === state.activeMetricKey) || null;
+    }
+
+    function metricsLoggedToday() {
+      const done = new Set();
+      const today = new Date().toDateString();
+
+      for (const record of state.vitals) {
+        const type = getFirstFieldValue(record.fields || {}, "Metric Type", "");
+        const when = new Date(getVitalDate(record));
+
+        if (Number.isNaN(when.getTime()) || when.toDateString() !== today) continue;
+
+        for (const metric of state.metrics) {
+          if (type ? type === metric.type : state.metrics.length === 1) done.add(metric.key);
         }
-      });
-
-      let body = null;
-
-      try {
-        body = await response.json();
-      } catch {
-        body = null;
       }
 
-      if (!response.ok) {
-        const apiError =
-          body?.error?.message ||
-          body?.error?.type ||
-          `Airtable request failed with status ${response.status}.`;
+      return done;
+    }
 
-        throw new Error(apiError);
+    function renderMetricPicker() {
+      const show = state.metrics.length > 1;
+      elements.metricPicker.classList.toggle("hidden", !show);
+
+      if (!show) {
+        elements.metricChips.innerHTML = "";
+        return;
       }
 
-      return body;
+      const done = metricsLoggedToday();
+
+      elements.metricChips.innerHTML = state.metrics
+        .map((m) => {
+          const active = m.key === state.activeMetricKey;
+          const isDone = done.has(m.key);
+          const hasDevice = Boolean(SIMULATED_DEVICE_CONFIG[m.type]) && !m.manualOnly;
+          const saved = active ? state.simulatedDevice : state.deviceByMetric[m.key]?.sim;
+          const connected = Boolean(saved && saved.connected);
+          const due = m.frequency && !/daily/i.test(m.frequency) ? m.frequency : "Due today";
+          const how = hasDevice ? (connected ? "device connected" : "device or manual") : "manual entry";
+
+          return `
+            <button type="button" class="metric-chip${active ? " active" : ""}${isDone ? " done" : ""}"
+              data-metric-key="${escapeHtml(m.key)}" role="tab" aria-selected="${active}">
+              <span class="metric-chip-name">${escapeHtml(m.type)}</span>
+              <span class="metric-chip-goal">Goal ${escapeHtml(formatMetricDisplay(m.type, m.target))}</span>
+              <span class="metric-chip-status">${isDone ? "✓ Logged today" : escapeHtml(due)} · ${how}</span>
+            </button>`;
+        })
+        .join("");
     }
 
-    async function fetchAllAirtableRecords(tableName, params) {
-      const records = [];
-      let offset = null;
+    /* The reading form, goal and device module all follow state.patient's
+       targetMetricType / targetValue, so selecting a metric points those at
+       the chosen metric. Each metric keeps its own device connection, last
+       device reading and typed draft, so manual and device readings can be
+       mixed across metrics. */
+    function selectMetric(key, options = {}) {
+      const patient = state.patient || null;
+      if (!patient) return;
 
-      do {
-        const searchParams = new URLSearchParams(params);
+      if (state.activeMetricKey && !options.initial) {
+        state.deviceByMetric[state.activeMetricKey] = {
+          sim: state.simulatedDevice,
+          source: state.readingSource,
+          draft: elements.readingInput.value
+        };
+      }
 
-        if (offset) {
-          searchParams.set("offset", offset);
+      const metric = state.metrics.find((m) => m.key === key) || state.metrics[0];
+      state.activeMetricKey = metric.key;
+
+      patient.targetMetricType = metric.type;
+      patient.targetValue = metric.target;
+      patient.manualOnly = metric.manualOnly;
+
+      configureMetricInput(patient);
+      configureSimulatedDeviceModule(patient);
+
+      const saved = state.deviceByMetric[metric.key];
+
+      if (saved) {
+        state.simulatedDevice = saved.sim;
+        state.readingSource = saved.source;
+
+        if (saved.sim.connected) {
+          renderSimulatedDeviceConnection();
         }
 
-        const data = await airtableRequest(
-          `${tableUrl(tableName)}?${searchParams.toString()}`
-        );
+        elements.readingInput.value = saved.draft || "";
+      }
 
-        records.push(...(data.records || []));
-        offset = data.offset || null;
-      } while (offset);
-
-      return records;
-    }
-
-    async function findPatientByPin(pin) {
-      const safePin = escapeAirtableFormulaString(pin);
-      const formula = `{App PIN}='${safePin}'`;
-
-      const records = await fetchAllAirtableRecords(TABLES.patients, {
-        filterByFormula: formula,
-        maxRecords: "1",
-        pageSize: "1"
-      });
-
-      return records[0] || null;
-    }
-
-    function normalizePatientRecord(record) {
-      const fields = record.fields || {};
-
-      return {
-        recordId: record.id,
-        name: getFirstFieldValue(fields, "Name", "Patient"),
-        displayName: getFirstFieldValue(
-          fields,
-          "Patient Display Name",
-          getFirstFieldValue(fields, "Name", "Patient")
-        ),
-        assignedDoctor: getFirstFieldValue(fields, "Assigned Doctor", ""),
-        targetMetricType: getFirstFieldValue(fields, "Target Metric Type", ""),
-        targetValue: getFirstFieldValue(fields, "Target Value", ""),
-        clinicChartId: getFirstFieldValue(fields, "Clinic Chart ID", "")
-      };
+      setStatus(elements.readingStatus, "");
+      renderMetricPicker();
     }
 
     function configureMetricInput(patient) {
@@ -2247,6 +2335,16 @@
           `Please submit the measurement requested by your care team. Your current goal is ${target}.`;
       }
 
+      if (state.metrics.length > 1) {
+        elements.planMetricType.textContent = state.metrics.map((m) => m.type).join(" · ");
+        elements.planTargetValue.textContent = state.metrics
+          .map((m) => formatMetricDisplay(m.type, m.target))
+          .join(" · ");
+        reminder =
+          `Your care team has asked you to track ${state.metrics.length} measurements. ` +
+          `Choose each one below and submit it by typing the value or using a connected device.`;
+      }
+
       elements.monitoringPlanReminder.textContent = reminder;
       elements.monitoringPlanCard.classList.remove("hidden");
     }
@@ -2269,7 +2367,7 @@
       const metric = patient.targetMetricType;
       const config = SIMULATED_DEVICE_CONFIG[metric];
 
-      if (!config) {
+      if (!config || patient.manualOnly) {
         elements.deviceCaptureCard.classList.add("hidden");
         return;
       }
@@ -2535,139 +2633,9 @@
       );
     }
 
-    function buildMessages(patient, evaluation, source) {
-      const metric = patient.targetMetricType;
-      const submitted = formatMetricDisplay(metric, evaluation.normalizedSubmittedValue);
-      const target = formatMetricDisplay(metric, evaluation.normalizedTargetValue);
-
-      const rewardConfig = REWARD_CONFIG[metric] || {
-        eligible: false,
-        milestone: null
-      };
-
-      const rewardEligible = evaluation.achieved && rewardConfig.eligible;
-
-      const sourceText = source || "Patient-entered manual reading";
-
-      let patientMessage = "";
-      let clinicalLog = "";
-
-      if (evaluation.achieved && rewardEligible) {
-        patientMessage =
-          `Reading received — goal achieved. Your submitted ${metric} of ${submitted} meets your current target of ${target}. A $${REWARD_AMOUNT.toFixed(
-            2
-          )} reward has been added to your Rewards Wallet.`;
-
-        clinicalLog =
-          `RPM prototype submission logged on ${new Date().toLocaleString()}. ` +
-          `Reading source: ${sourceText}. ` +
-          `Patient-reported ${metric}: ${submitted}. Configured target: ${target}. ` +
-          `Automated prototype evaluation: Target Achieved. Reward-eligible metric; $${REWARD_AMOUNT.toFixed(
-            2
-          )} wallet transaction created. ` +
-          `System-generated prototype workflow entry; not a substitute for clinical assessment.`;
-      } else if (evaluation.achieved) {
-        patientMessage =
-          `Reading received — goal achieved. Your submitted ${metric} of ${submitted} meets your current target of ${target}. This measurement has been logged for your care team. Rewards are not currently offered for this metric.`;
-
-        clinicalLog =
-          `RPM prototype submission logged on ${new Date().toLocaleString()}. ` +
-          `Reading source: ${sourceText}. ` +
-          `Patient-reported ${metric}: ${submitted}. Configured target: ${target}. ` +
-          `Automated prototype evaluation: Target Achieved. No reward issued because this metric is not reward-enabled in the current prototype. ` +
-          `System-generated prototype workflow entry; not a substitute for clinical assessment.`;
-      } else {
-        patientMessage =
-          `Reading received. Your submitted ${metric} of ${submitted} does not meet your current target of ${target} today, so no reward was issued. Please continue your care plan and submit your next reading as scheduled.`;
-
-        clinicalLog =
-          `RPM prototype submission logged on ${new Date().toLocaleString()}. ` +
-          `Reading source: ${sourceText}. ` +
-          `Patient-reported ${metric}: ${submitted}. Configured target: ${target}. ` +
-          `Automated prototype evaluation: Target Missed. No reward issued. ` +
-          `System-generated prototype workflow entry; not a substitute for clinical assessment.`;
-      }
-
-      return {
-        rewardEligible,
-        milestone: rewardConfig.milestone,
-        patientMessage,
-        clinicalLog
-      };
-    }
-
-    async function createVitalsLog(patient, submittedValue, evaluation, messages) {
-      const payload = {
-        records: [
-          {
-            fields: {
-              Patient: [patient.recordId],
-              "Patient Submitted Value": submittedValue,
-              "AI Evaluation Status": evaluation.achieved
-                ? "Target Achieved"
-                : "Target Missed",
-              "AI Coach Message": messages.patientMessage,
-              "CPT 99457 Log": messages.clinicalLog,
-              "Submitted PIN Verification": state.submittedPin
-            }
-          }
-        ]
-      };
-
-      const data = await airtableRequest(tableUrl(TABLES.vitals), {
-        method: "POST",
-        body: JSON.stringify(payload)
-      });
-
-      return data.records?.[0] || null;
-    }
-
-    async function createReward(patient, milestone) {
-      const payload = {
-        records: [
-          {
-            fields: {
-              Patient: [patient.recordId],
-              Amount: REWARD_AMOUNT,
-              "Milestone Trigger": milestone
-            }
-          }
-        ]
-      };
-
-      const data = await airtableRequest(tableUrl(TABLES.wallet), {
-        method: "POST",
-        body: JSON.stringify(payload)
-      });
-
-      return data.records?.[0] || null;
-    }
-
-    function linkedPatientFormula(patientName) {
-      const safePatientName = escapeAirtableFormulaString(patientName);
-      return `{Patient}='${safePatientName}'`;
-    }
-
-    async function fetchPatientVitals(patientName) {
-      return fetchAllAirtableRecords(TABLES.vitals, {
-        filterByFormula: linkedPatientFormula(patientName),
-        "sort[0][field]": "System Created Time",
-        "sort[0][direction]": "desc",
-        maxRecords: String(MAX_HISTORY_RECORDS),
-        pageSize: String(MAX_HISTORY_RECORDS)
-      });
-    }
-
-    async function fetchPatientRewards(patientName) {
-      return fetchAllAirtableRecords(TABLES.wallet, {
-        filterByFormula: linkedPatientFormula(patientName),
-        "sort[0][field]": "Date Created",
-        "sort[0][direction]": "desc",
-        maxRecords: String(MAX_HISTORY_RECORDS),
-        pageSize: String(MAX_HISTORY_RECORDS)
-      });
-    }
-
+    /* Fields beyond the original schema are optional: if the base does not
+       have one yet (or rejects its value) it is dropped and the save retried,
+       so the app keeps working while the base is being updated. */
     function getVitalDate(record) {
       const fields = record.fields || {};
       return fields["System Created Time"] || record.createdTime || "";
@@ -2716,6 +2684,7 @@
           );
 
           const message = getFirstFieldValue(fields, "AI Coach Message", "");
+          const metricName = getFirstFieldValue(fields, "Metric Type", "");
           const date = getVitalDate(record);
 
           let pillClass = "pill-other";
@@ -2731,7 +2700,7 @@
           return `
             <article class="history-row">
               <div>
-                <div class="history-reading">${escapeHtml(value)}</div>
+                <div class="history-reading">${metricName ? `<span class="metric-tag">${escapeHtml(metricName)}</span>` : ""}${escapeHtml(value)}</div>
                 <div class="history-date">${escapeHtml(formatDateTime(date))}</div>
               </div>
 
@@ -2817,16 +2786,14 @@
         '<div class="empty-state"><span class="loading"><span class="spinner"></span>Loading rewards activity…</span></div>';
 
       try {
-        const [vitals, rewards] = await Promise.all([
-          fetchPatientVitals(state.patient.name),
-          fetchPatientRewards(state.patient.name)
-        ]);
+        const { vitals, rewards } = await patientApi("/history");
 
-        state.vitals = vitals;
-        state.rewards = rewards;
+        state.vitals = vitals || [];
+        state.rewards = rewards || [];
 
-        renderVitals(vitals);
-        renderRewards(rewards);
+        renderVitals(state.vitals);
+        renderRewards(state.rewards);
+        renderMetricPicker();
       } catch (error) {
         const errorMessage = escapeHtml(
           error.message || "Unable to refresh patient activity."
@@ -2882,8 +2849,9 @@
         body =
           `Your submitted ${metric} of ${submitted} meets your current target of ${target}. Your measurement has been logged for your care team.`;
 
-        rewardLine =
-          '<div class="no-reward-line">ⓘ Rewards are not currently offered for this metric</div>';
+        rewardLine = messages.rewardLimited
+          ? '<div class="no-reward-line">ⓘ You already earned today’s reward for this measurement</div>'
+          : '<div class="no-reward-line">ⓘ Rewards are not currently offered for this metric</div>';
       } else {
         body =
           `Your submitted ${metric} of ${submitted} does not meet your current target of ${target} today. Your measurement has been logged.`;
@@ -2927,33 +2895,19 @@
         return;
       }
 
-      if (!isPatConfigured()) {
-        setStatus(
-          elements.pinStatus,
-          "Add your dedicated Airtable prototype PAT in the AIRTABLE_PAT configuration constant before testing this app.",
-          "error"
-        );
-
-        return;
-      }
-
       setButtonLoading(elements.pinSubmitButton, true, "Verifying…");
 
       try {
-        const record = await findPatientByPin(pin);
+        const session = await patientApi("/login", {
+          method: "POST",
+          body: JSON.stringify({ pin })
+        });
 
-        if (!record) {
-          setStatus(
-            elements.pinStatus,
-            "We could not verify that PIN. Please check the PIN provided by your clinic and try again.",
-            "error"
-          );
-          return;
-        }
+        const patient = session.patient;
 
-        const patient = normalizePatientRecord(record);
+        state.metrics = session.metrics || [];
 
-        if (!patient.targetMetricType || patient.targetValue === "") {
+        if (!state.metrics.length) {
           setStatus(
             elements.pinStatus,
             "This patient account is missing a configured monitoring type or target. Please contact the clinic.",
@@ -2962,8 +2916,12 @@
           return;
         }
 
+        state.deviceByMetric = {};
+        state.activeMetricKey = "";
+        state.token = session.token;
+        state.vitals = session.vitals || [];
+        state.rewards = session.rewards || [];
         state.patient = patient;
-        state.submittedPin = pin;
         state.readingSource = "Patient-entered manual reading";
 
         elements.patientAvatar.textContent = getInitials(patient.name);
@@ -2982,8 +2940,7 @@
         elements.patientMeta.textContent =
           metaParts.join(" · ") || "Remote patient monitoring participant";
 
-        configureMetricInput(patient);
-        configureSimulatedDeviceModule(patient);
+        selectMetric(state.metrics[0].key, { initial: true });
         renderMonitoringPlan(patient);
 
         elements.submissionResult.className = "hidden";
@@ -2993,13 +2950,15 @@
 
         elements.readingInput.focus();
 
-        await refreshPatientData();
+        renderVitals(state.vitals);
+        renderRewards(state.rewards);
+        renderMetricPicker();
       } catch (error) {
         setStatus(
           elements.pinStatus,
-          `Unable to verify the PIN right now. ${
-            error.message || "Please try again."
-          }`,
+          error.status === 401 || error.status === 400 || error.status === 429
+            ? error.message
+            : `Unable to sign in right now. ${error.message || "Please try again."}`,
           "error"
         );
       } finally {
@@ -3030,14 +2989,16 @@
         return;
       }
 
-      let evaluation;
+      const activeMetric = currentMetric();
 
+      if (!activeMetric) {
+        setStatus(elements.readingStatus, "Choose a measurement first.", "error");
+        return;
+      }
+
+      // Quick format check so mistakes are caught before the round trip; the proxy checks again.
       try {
-        evaluation = evaluateReading(
-          state.patient.targetMetricType,
-          state.patient.targetValue,
-          submittedValue
-        );
+        evaluateReading(activeMetric.type, activeMetric.target, submittedValue);
       } catch (error) {
         setStatus(elements.readingStatus, error.message, "error");
         elements.readingInput.focus();
@@ -3045,51 +3006,74 @@
       }
 
       const source = state.readingSource || "Patient-entered manual reading";
-      const messages = buildMessages(state.patient, evaluation, source);
+      const usingDevice = /simulated/i.test(source);
 
       setButtonLoading(elements.readingSubmitButton, true, "Saving reading…");
 
       try {
-        await createVitalsLog(
-          state.patient,
-          evaluation.normalizedSubmittedValue,
-          evaluation,
-          messages
-        );
+        const result = await patientApi("/readings", {
+          method: "POST",
+          body: JSON.stringify({
+            metricKey: activeMetric.key,
+            value: submittedValue,
+            source: usingDevice ? "simulated" : "manual",
+            deviceName: usingDevice ? state.simulatedDevice.deviceName : ""
+          })
+        });
 
-        if (messages.rewardEligible) {
-          setButtonLoading(
-            elements.readingSubmitButton,
-            true,
-            "Adding reward…"
-          );
-
-          await createReward(state.patient, messages.milestone);
+        if (result.droppedFields && result.droppedFields.length) {
+          console.warn("Vitals Log fields not yet available in the base:", result.droppedFields.join(", "));
         }
 
-        renderSubmissionResult(evaluation, messages, source);
+        renderSubmissionResult(
+          {
+            achieved: result.achieved,
+            normalizedSubmittedValue: result.normalizedSubmittedValue,
+            normalizedTargetValue: result.normalizedTargetValue
+          },
+          {
+            rewardEligible: result.rewardEligible,
+            rewardLimited: result.rewardLimited
+          },
+          source
+        );
 
         elements.readingInput.value = "";
         state.readingSource = "Patient-entered manual reading";
 
         setStatus(
           elements.readingStatus,
-          "Your submission has been saved.",
-          "success"
+          result.rewardError
+            ? "Your reading was saved, but its reward could not be recorded. Please tell your clinic."
+            : "Your submission has been saved.",
+          result.rewardError ? "error" : "success"
         );
 
         await refreshPatientData();
+
+        const doneNow = metricsLoggedToday();
+        const nextMetric = state.metrics.find(
+          (m) => m.key !== state.activeMetricKey && !doneNow.has(m.key)
+        );
+
+        if (nextMetric && !result.rewardError) {
+          setStatus(
+            elements.readingStatus,
+            `Your submission has been saved. Next measurement due: ${nextMetric.type}.`,
+            "success"
+          );
+        }
 
         elements.submissionResult.scrollIntoView({
           behavior: "smooth",
           block: "center"
         });
       } catch (error) {
+        if (error.status === 401) return;
+
         setStatus(
           elements.readingStatus,
-          `Your reading could not be saved. ${
-            error.message || "Please try again."
-          }`,
+          `Your reading could not be saved. ${error.message || "Please try again."}`,
           "error"
         );
       } finally {
@@ -3099,10 +3083,15 @@
 
     function signOut() {
       state.patient = null;
-      state.submittedPin = "";
+      state.token = "";
       state.vitals = [];
       state.rewards = [];
+      state.metrics = [];
+      state.activeMetricKey = "";
+      state.deviceByMetric = {};
       resetSimulatedDeviceState();
+      elements.metricPicker.classList.add("hidden");
+      elements.metricChips.innerHTML = "";
 
       elements.pinForm.reset();
       elements.readingForm.reset();
@@ -3212,6 +3201,13 @@ showScreen("pin")
     elements.readingForm.addEventListener("submit", handleReadingSubmit);
     elements.signOutButton.addEventListener("click", signOut);
     elements.refreshButton.addEventListener("click", refreshPatientData);
+
+    elements.metricChips.addEventListener("click", (event) => {
+      const chip = event.target.closest("[data-metric-key]");
+      if (!chip || chip.dataset.metricKey === state.activeMetricKey) return;
+      selectMetric(chip.dataset.metricKey);
+      elements.readingInput.focus();
+    });
 
     elements.connectSimulatedDeviceButton.addEventListener(
       "click",
