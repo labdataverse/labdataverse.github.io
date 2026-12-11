@@ -1,4 +1,4 @@
-const CACHE_NAME = "rpm-rewards-patient-v3";
+const CACHE_NAME = "rpm-rewards-patient-v3.0";
 
 const APP_SHELL = [
   "/rpm.html",
