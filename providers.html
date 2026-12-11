@@ -1607,7 +1607,7 @@
       </div>
 
       <div class="topbar-actions">
-        <span class="prototype-badge">Provider Prototype v8</span>
+        <span class="prototype-badge">Provider Prototype v9</span>
       </div>
     </header>
 
@@ -2088,8 +2088,13 @@
       providers: "Providers",
       billingLedgers: "RPM Billing Period Ledger",
       clinicalTimeLogs: "Clinical Time Log",
-      communicationEvents: "Communication Events"
+      communicationEvents: "Communication Events",
+      metrics: "Monitored Metrics"
     };
+
+    const METRIC_TYPE_OPTIONS = ["Blood Pressure", "Weight (lbs)", "HbA1c (%)", "BMI", "Heart Rate (bpm)"];
+    const METRIC_STATUS_OPTIONS = ["Active", "Paused", "Ended"];
+    const METRIC_FREQUENCY_OPTIONS = ["Daily", "Weekly", "Monthly", "As available"];
 
     const REVENUE_PER_ACTIVE_PATIENT = 150;
     const PLATFORM_REVENUE_SHARE = 0.50;
@@ -2565,6 +2570,24 @@
       };
     }
 
+    function normalizeMetric(record) {
+      const fields = record.fields || {};
+
+      return {
+        recordId: record.id,
+        patientIds: getArrayFieldValue(fields, "Patient"),
+        type: normalizeSingleSelect(fields["Metric Type"], ""),
+        target: String(getFirstFieldValue(fields, "Target Value", "")).trim(),
+        status: normalizeSingleSelect(fields["Status"], ""),
+        primary: Boolean(fields["Primary"]),
+        manualOnly: Boolean(fields["Manual Only"]),
+        device: String(getFirstFieldValue(fields, "Device / Source", "")).trim(),
+        frequency: normalizeSingleSelect(fields["Expected Frequency"], ""),
+        start: String(fields["Start Date"] || "").slice(0, 10),
+        end: String(fields["End Date"] || "").slice(0, 10)
+      };
+    }
+
     function normalizeVital(record) {
       const fields = record.fields || {};
 
@@ -2586,6 +2609,8 @@
         cptLog: getFirstFieldValue(fields, "CPT 99457 Log", ""),
         createdTime: fields["System Created Time"] || record.createdTime || "",
         measurementTimestamp: fields["Measurement Timestamp"] || "",
+        metricType: normalizeSingleSelect(fields["Metric Type"], ""),
+        metricRecordIds: getArrayFieldValue(fields, "Monitored Metric"),
         dataSource: normalizeSingleSelect(fields["Data Source"], ""),
         dataQuality: normalizeSingleSelect(fields["Data Quality Status"], ""),
         deviceId: getFirstFieldValue(fields, "Device Identifier", ""),
@@ -2920,6 +2945,18 @@
       });
 
       return records.map(normalizeVital);
+    }
+
+    async function fetchMetricsForPatient(patient) {
+      const records = await fetchAllRecords(TABLES.metrics, {
+        filterByFormula: patientHistoryFormula(patient.name)
+      });
+
+      // Patient names are not unique keys, so keep only rows linked to this patient record.
+      return records
+        .map(normalizeMetric)
+        .filter((metric) => metric.patientIds.includes(patient.recordId))
+        .sort((a, b) => Number(b.primary) - Number(a.primary) || a.type.localeCompare(b.type));
     }
 
     async function fetchRewardsForPatient(patientName, maxRecords = MAX_PATIENT_DETAIL_HISTORY) {
@@ -3289,12 +3326,13 @@
           return [];
         });
 
-      const [vitals, rewards, ledgers, allTimeLogs, allCommunicationEvents] = await Promise.all([
+      const [vitals, rewards, ledgers, allTimeLogs, allCommunicationEvents, metrics] = await Promise.all([
         fetchVitalsForPatient(patient.name, MAX_PATIENT_DETAIL_HISTORY),
         fetchRewardsForPatient(patient.name, MAX_PATIENT_DETAIL_HISTORY),
         fetchLedgersForPatient(patient.name),
         safely(fetchTimeLogsForPatient(patient.name), "Clinical Time Log"),
-        safely(fetchCommunicationForPatient(patient.name), "Communication Events")
+        safely(fetchCommunicationForPatient(patient.name), "Communication Events"),
+        fetchMetricsForPatient(patient).catch(() => null)
       ]);
 
       const activeLedger =
@@ -3308,6 +3346,7 @@
         activeLedger,
         allTimeLogs,
         allCommunicationEvents,
+        metrics,
         timeLogs: [],
         communicationEvents: [],
         loadWarnings
@@ -3619,6 +3658,7 @@
            el.patientDrawerBody.innerHTML = `
         ${entryParts.flash}${summaryHtml}
         ${patientDetails}
+        ${metricsSectionHtml(state.patientDetail)}
         ${patientCommunicationHtml}
         ${entryParts.ledgerPicker}
         ${billingReadinessHtml}
@@ -3699,9 +3739,271 @@
       return buttons.join("");
     }
 
+    /* ================================================================
+       MONITORED METRICS
+       A patient may be monitored on several metrics. Each row in
+       "Monitored Metrics" has its own target, device/source and status.
+       Billing is still per patient: a device day counts when any verified
+       reading from any metric arrives that day.
+       ================================================================ */
+
+    function metricLabelPill(metric) {
+      const cls = /active/i.test(metric.status) || !metric.status ? "pill-success" : /paused/i.test(metric.status) ? "pill-warning" : "pill-neutral";
+      return `<span class="pill ${cls}">${escapeHtml(metric.status || "Active")}</span>`;
+    }
+
+    function metricsSectionHtml(detail) {
+      const metrics = detail.metrics;
+
+      if (metrics === null) {
+        return `
+          <section class="drawer-section" id="metricsSection">
+            <div class="drawer-section-head"><div><h3>Monitored Metrics</h3>
+            <p>The Monitored Metrics table could not be read, so this patient is shown with the single metric on the Patients record.</p></div></div>
+          </section>`;
+      }
+
+      const rows = metrics.map((metric) => `
+        <div class="wallet-row" data-metric-row="${escapeHtml(metric.recordId)}">
+          <div>
+            <div class="wallet-amount" style="font-size:1rem;">${escapeHtml(metric.type || "—")} · goal ${escapeHtml(formatMetric(metric.type, metric.target))}</div>
+            <div class="wallet-meta">
+              ${metricLabelPill(metric)}
+              ${metric.primary ? '<span class="pill pill-neutral">Primary</span>' : ""}
+              ${metric.manualOnly ? '<span class="pill pill-neutral">Manual only</span>' : ""}
+              ${metric.frequency ? ` · ${escapeHtml(metric.frequency)}` : ""}
+              ${metric.device ? ` · ${escapeHtml(metric.device)}` : ""}
+              ${metric.start ? ` · from ${escapeHtml(metric.start)}` : ""}${metric.end ? ` · to ${escapeHtml(metric.end)}` : ""}
+            </div>
+          </div>
+          <div class="button-row" style="margin:0; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
+            <button class="button button-secondary button-small metric-edit-button" data-record-id="${escapeHtml(metric.recordId)}" type="button">Edit</button>
+            ${/ended/i.test(metric.status) ? "" : `<button class="button button-secondary button-small metric-status-button" data-record-id="${escapeHtml(metric.recordId)}" data-next="${/paused/i.test(metric.status) ? "Active" : "Paused"}" type="button">${/paused/i.test(metric.status) ? "Resume" : "Pause"}</button>
+            <button class="button button-danger button-small metric-status-button" data-record-id="${escapeHtml(metric.recordId)}" data-next="Ended" type="button">End</button>`}
+          </div>
+        </div>`).join("");
+
+      const legacyNote = !metrics.length
+        ? '<div class="notice"><span class="notice-icon">ⓘ</span><span>No metrics are set up yet, so the patient app uses the single metric from the Patient Overview. Adding a metric here replaces that: add every metric the patient should track, including the current one.</span></div>'
+        : "";
+
+      return `
+        <section class="drawer-section" id="metricsSection">
+          <div class="drawer-section-head">
+            <div>
+              <h3>Monitored Metrics</h3>
+              <p>What this patient is asked to measure. Billing stays per patient; a device day counts when any verified reading from any metric arrives that day.</p>
+            </div>
+            <button id="addMetricButton" class="button button-secondary button-small" type="button">Add metric</button>
+          </div>
+          ${legacyNote}
+          ${rows || ""}
+          <form id="metricForm" class="hidden" novalidate style="margin-top:14px;">
+            <input type="hidden" id="mfRecordId" value="" />
+            <div class="form-grid">
+              <div class="field">
+                <label for="mfType">Metric <span class="required-star">*</span></label>
+                <select id="mfType">${METRIC_TYPE_OPTIONS.map((option) => `<option value="${escapeHtml(option)}">${escapeHtml(option)}</option>`).join("")}</select>
+              </div>
+              <div class="field">
+                <label for="mfTarget">Target <span class="required-star">*</span></label>
+                <input id="mfTarget" type="text" maxlength="15" placeholder="Example: 130/80" />
+              </div>
+              <div class="field">
+                <label for="mfFrequency">Expected frequency</label>
+                <select id="mfFrequency">${METRIC_FREQUENCY_OPTIONS.map((option) => `<option value="${escapeHtml(option)}">${escapeHtml(option)}</option>`).join("")}</select>
+              </div>
+              <div class="field">
+                <label for="mfDevice">Device / source</label>
+                <input id="mfDevice" type="text" maxlength="80" placeholder="Optional, for example the cuff model" />
+              </div>
+              <div class="field">
+                <label for="mfStart">Start date</label>
+                <input id="mfStart" type="date" />
+              </div>
+              <div class="field">
+                <label for="mfEnd">End date</label>
+                <input id="mfEnd" type="date" />
+              </div>
+            </div>
+            ${checkRowHtml("mfPrimary", "Primary metric", "Shown first, and copied to the patient's Target Metric Type and Target Value.", false)}
+            ${checkRowHtml("mfManual", "Manual entry only", "Hides the device panel for this metric in the patient app.", false)}
+            <div id="metricFormStatus" class="status-message" role="alert"></div>
+            <div class="button-row">
+              <button id="mfSaveButton" class="button button-primary button-small" type="submit">Save metric</button>
+              <button id="mfCancelButton" class="button button-secondary button-small" type="button">Cancel</button>
+            </div>
+          </form>
+          <div id="metricListStatus" class="status-message" role="alert"></div>
+        </section>`;
+    }
+
+    function metricFormOpen(metric) {
+      const form = document.getElementById("metricForm");
+      if (!form) return;
+
+      const set = (id, value) => { const node = document.getElementById(id); if (node) node.value = value; };
+      set("mfRecordId", metric?.recordId || "");
+      set("mfType", metric?.type || METRIC_TYPE_OPTIONS[0]);
+      set("mfTarget", metric?.target || "");
+      set("mfFrequency", metric?.frequency || METRIC_FREQUENCY_OPTIONS[0]);
+      set("mfDevice", metric?.device || "");
+      set("mfStart", metric?.start || "");
+      set("mfEnd", metric?.end || "");
+      document.getElementById("mfPrimary").checked = Boolean(metric?.primary);
+      document.getElementById("mfManual").checked = Boolean(metric?.manualOnly);
+      document.getElementById("mfType").disabled = Boolean(metric);
+      setStatus(document.getElementById("metricFormStatus"), "");
+      form.classList.remove("hidden");
+      document.getElementById("mfTarget").focus();
+    }
+
+    function wireMetricControls() {
+      const frozen = typeof isBilledLocked === "function" && isBilledLocked();
+
+      document.getElementById("addMetricButton")?.addEventListener("click", () => metricFormOpen(null));
+      document.getElementById("mfCancelButton")?.addEventListener("click", () => document.getElementById("metricForm").classList.add("hidden"));
+      document.getElementById("metricForm")?.addEventListener("submit", saveMetric);
+
+      document.querySelectorAll(".metric-edit-button").forEach((node) => node.addEventListener("click", () => {
+        const metric = (state.patientDetail?.metrics || []).find((row) => row.recordId === node.dataset.recordId);
+        if (metric) metricFormOpen(metric);
+      }));
+
+      document.querySelectorAll(".metric-status-button").forEach((node) => node.addEventListener("click", () => setMetricStatus(node.dataset.recordId, node.dataset.next, node)));
+
+      void frozen;
+    }
+
+    function todayIsoDate() {
+      const now = new Date();
+      return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    }
+
+    async function syncPrimaryMetricToPatient(metric) {
+      await patchPatientRecord(state.selectedPatient.recordId, {
+        "Target Metric Type": metric.type,
+        "Target Value": metric.target
+      });
+    }
+
+    async function clearOtherPrimaries(keepRecordId) {
+      const others = (state.patientDetail?.metrics || []).filter((row) => row.primary && row.recordId !== keepRecordId);
+
+      for (const row of others) {
+        await apiRequest(recordUrl(TABLES.metrics, row.recordId), { method: "PATCH", body: JSON.stringify({ fields: { Primary: false } }) });
+      }
+    }
+
+    async function saveMetric(event) {
+      event.preventDefault();
+
+      const status = document.getElementById("metricFormStatus");
+      const button = document.getElementById("mfSaveButton");
+      const recordId = val("mfRecordId");
+      const type = val("mfType");
+      const target = val("mfTarget").trim();
+      const start = val("mfStart");
+      const end = val("mfEnd");
+      const primary = isChecked("mfPrimary");
+      const existing = (state.patientDetail?.metrics || []);
+
+      if (!type || !target) return setStatus(status, "Choose a metric and enter a target.", "error");
+
+      try {
+        validateTargetFormat(type, target);
+      } catch (error) {
+        return setStatus(status, error.message, "error");
+      }
+
+      if (start && end && end < start) return setStatus(status, "The end date is before the start date.", "error");
+
+      const clash = existing.find((row) => row.type === type && row.recordId !== recordId && !/ended/i.test(row.status));
+      if (clash) return setStatus(status, `${type} is already monitored for this patient. Edit that row instead, or end it first.`, "error");
+
+      const fields = {
+        "Metric Type": type,
+        "Target Value": target,
+        "Expected Frequency": val("mfFrequency") || undefined,
+        "Device / Source": val("mfDevice").trim(),
+        Primary: primary,
+        "Manual Only": isChecked("mfManual"),
+        "Start Date": start || null,
+        "End Date": end || null
+      };
+
+      if (!recordId) {
+        fields.Patient = [state.selectedPatient.recordId];
+        fields.Status = "Active";
+        if (!existing.length) fields.Primary = true; // the first metric is the primary one
+      }
+
+      for (const key of Object.keys(fields)) if (fields[key] === undefined) delete fields[key];
+
+      setButtonLoading(button, true, "Saving…");
+
+      try {
+        let savedId = recordId;
+
+        if (recordId) {
+          await apiRequest(recordUrl(TABLES.metrics, recordId), { method: "PATCH", body: JSON.stringify({ fields, typecast: true }) });
+        } else {
+          const created = await apiRequest(tableUrl(TABLES.metrics), { method: "POST", body: JSON.stringify({ records: [{ fields }], typecast: true }) });
+          savedId = created.records?.[0]?.id || "";
+        }
+
+        if (fields.Primary) {
+          await clearOtherPrimaries(savedId);
+          await syncPrimaryMetricToPatient({ type, target });
+        }
+
+        await refreshDashboard();
+        const refreshed = state.allPatients.find((patient) => patient.recordId === state.selectedPatient.recordId);
+        if (refreshed) state.selectedPatient = refreshed;
+        await refreshPatientDetail(state.patientDetail?.activeLedger?.recordId || null, null);
+        setStatus(document.getElementById("metricListStatus"), `${type} saved.`, "success");
+      } catch (error) {
+        setStatus(status, `The metric could not be saved. ${error.message || ""}`.trim(), "error");
+      } finally {
+        setButtonLoading(button, false);
+      }
+    }
+
+    async function setMetricStatus(recordId, next, button) {
+      const listStatus = document.getElementById("metricListStatus");
+      const metric = (state.patientDetail?.metrics || []).find((row) => row.recordId === recordId);
+
+      if (!metric) return;
+
+      if (next === "Ended" && !window.confirm(`End monitoring of ${metric.type} for this patient? The patient will stop seeing it. Past readings stay on record.`)) return;
+
+      const fields = { Status: next };
+      if (next === "Ended" && !metric.end) fields["End Date"] = todayIsoDate();
+      if (next === "Active" && metric.end && metric.end < todayIsoDate()) fields["End Date"] = null;
+
+      setButtonLoading(button, true, "Saving…");
+
+      try {
+        await apiRequest(recordUrl(TABLES.metrics, recordId), { method: "PATCH", body: JSON.stringify({ fields, typecast: true }) });
+        await refreshPatientDetail(state.patientDetail?.activeLedger?.recordId || null, null);
+        setStatus(document.getElementById("metricListStatus"), `${metric.type} is now ${next.toLowerCase()}.`, "success");
+      } catch (error) {
+        setStatus(listStatus, `The change could not be saved. ${error.message || ""}`.trim(), "error");
+        setButtonLoading(button, false);
+      }
+    }
+
     function renderVitalTimelineItem(vital) {
-      const metric = vital.metricCategory || state.selectedPatient?.metric || "Reading";
-      const target = vital.targetBaseline || state.selectedPatient?.target || "—";
+      const rows = state.patientDetail?.metrics || [];
+      const linked = rows.find((row) => vital.metricRecordIds.includes(row.recordId));
+      const sameType = vital.metricType ? rows.filter((row) => row.type === vital.metricType) : [];
+      const metric = vital.metricType || vital.metricCategory || state.selectedPatient?.metric || "Reading";
+      // The "Patient Target Baseline" lookup always shows the patient's primary target, so it is
+      // only trusted for readings that carry no metric of their own.
+      const target = linked?.target
+        || (sameType.length === 1 ? sameType[0].target : "")
+        || (vital.metricType ? "" : (vital.targetBaseline || state.selectedPatient?.target))
+        || "—";
 
       return `
         <article class="timeline-item">
@@ -3712,7 +4014,7 @@
               </div>
               <div class="timeline-meta">
                 Configured target: ${escapeHtml(target)} ·
-                ${escapeHtml(formatDateTime(vital.createdTime))}
+                ${vital.dataSource ? `${escapeHtml(vital.dataSource)} · ` : ""}${escapeHtml(formatDateTime(vital.createdTime))}
               </div>
             </div>
             <span class="pill ${resultPillClass(vital.evaluationStatus)}">
@@ -3761,6 +4063,7 @@
       wireAgentControls();
       wireEngineControls();
       wireReviewControls();
+      wireMetricControls();
 
       const editToggle = document.getElementById("toggleEditPatientButton");
       const editForm = document.getElementById("editPatientForm");
@@ -7144,6 +7447,25 @@ The packet includes "computed_facts" calculated by trusted application code from
       const otherDays = countKind("other");
       const qualifyingDays = verifiedDays + (options.countSimulated ? simulatedDays : 0);
 
+      /* Informational only: which metrics supplied the qualifying days. A day with readings from
+         several metrics counts once for billing; here it is listed under each metric that had one. */
+      const metricDays = new Map();
+      const metricReadings = new Map();
+      for (const { vital, day } of vitalsInWindow) {
+        const metricName = vital.metricType || "(metric not recorded)";
+        metricReadings.set(metricName, (metricReadings.get(metricName) || 0) + 1);
+        const kind = classifyVitalSource(vital.dataSource);
+        if (kind === "verified" || (kind === "simulated" && options.countSimulated)) {
+          if (!metricDays.has(metricName)) metricDays.set(metricName, new Set());
+          metricDays.get(metricName).add(day);
+        }
+      }
+      const byMetric = [...metricReadings.keys()].sort().map((metricName) => ({
+        metric: metricName,
+        readings_in_window: metricReadings.get(metricName),
+        qualifying_device_days: metricDays.get(metricName)?.size || 0
+      }));
+
       /* ----- unlinked records dated in the month ----- */
       const linkedLogIds = new Set(timeLogs.map((entry) => entry.recordId));
       const linkedEventIds = new Set(events.map((entry) => entry.recordId));
@@ -7176,7 +7498,8 @@ The packet includes "computed_facts" calculated by trusted application code from
           manual_entry_days: manualDays,
           other_or_unknown_source_days: otherDays,
           qualifying_days_for_this_run: qualifyingDays,
-          simulated_counted_as_qualifying: Boolean(options.countSimulated)
+          simulated_counted_as_qualifying: Boolean(options.countSimulated),
+          by_metric_informational: byMetric
         },
         ledger_conflict_flag: ledgerConflict || "None",
         unlinked_records_dated_in_month: { time_logs: unlinkedLogs, communication_events: unlinkedEvents }
@@ -7226,12 +7549,14 @@ The packet includes "computed_facts" calculated by trusted application code from
         vitals_readings: vitalsInWindow.slice(-AGENT_VITALS_PACKET_LIMIT).map(({ vital, day }) => ({
           id: vital.alias,
           date_local: day,
+          metric: vital.metricType || null,
           data_source: vital.dataSource || "(blank)",
           quality: vital.dataQuality || null,
           device_id: vital.deviceId || null
         })),
         data_notes: [
           "Times are clinic local time. Management minutes use the calendar month; device days use the monitoring period.",
+          "A patient may be monitored on several metrics. A device day counts once when ANY verified reading from ANY metric arrives that day; billing is per patient, not per metric.",
           "Only records linked to this billing ledger are included.",
           `${unlinkedLogs} time log(s) and ${unlinkedEvents} communication event(s) dated in this month are not linked to this ledger and are excluded.`,
           options.countSimulated
@@ -8117,6 +8442,14 @@ The packet includes "computed_facts" calculated by trusted application code from
       };
     }
 
+    function metricBreakdownHtml() {
+      const list = agentState().facts?.facts?.device_days?.by_metric_informational || [];
+      if (list.length < 2) return "";
+
+      return `<p class="small" style="margin-top:10px;"><strong>Readings by metric (information only; billing counts each day once for the patient):</strong>
+        ${list.map((entry) => `${escapeHtml(entry.metric)}: ${entry.readings_in_window} reading(s), ${entry.qualifying_device_days} qualifying day(s)`).join(" · ")}</p>`;
+    }
+
     function compareRowsFor(results) {
       const liveText = (result) => (result.live.verified ? "Verified" : "None found");
       const rows = [
@@ -8312,6 +8645,7 @@ The packet includes "computed_facts" calculated by trusted application code from
               </tbody>
             </table>
           </div>
+          ${metricBreakdownHtml()}
 
           ${checksHtml}
 
