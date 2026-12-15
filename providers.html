@@ -1607,7 +1607,7 @@
       </div>
 
       <div class="topbar-actions">
-        <span class="prototype-badge">Provider Prototype v9</span>
+        <span class="prototype-badge">Provider Prototype v10</span>
       </div>
     </header>
 
@@ -2096,6 +2096,14 @@
     const METRIC_STATUS_OPTIONS = ["Active", "Paused", "Ended"];
     const METRIC_FREQUENCY_OPTIONS = ["Daily", "Weekly", "Monthly", "As available"];
 
+    /* Reward rules. The proxy worker enforces these; the values here only drive what this screen shows
+       and validates, so keep both objects in step with REWARD_DEFAULTS / REWARD_CEILINGS in the worker.
+       The ceilings are placeholders until counsel approves limits. */
+    const REWARD_DEFAULTS = { amount: 5, readingsPerDay: 1, capDay: 5, capWeek: 25, capMonth: 75 };
+    const REWARD_CEILINGS = { amount: 10, readingsPerDay: 3, capDay: 20, capWeek: 50, capMonth: 100 };
+    const REWARD_LOG_FIELD = "Reward Settings Log";
+    const REWARD_ENABLED_TYPES = ["Blood Pressure", "Weight (lbs)"];
+
     const REVENUE_PER_ACTIVE_PATIENT = 150;
     const PLATFORM_REVENUE_SHARE = 0.50;
     const MAX_PATIENT_DETAIL_HISTORY = 10;
@@ -2543,6 +2551,12 @@
       };
     }
 
+    function optionalNumber(value) {
+      if (value === null || value === undefined || value === "") return null;
+      const number = Number(value);
+      return Number.isFinite(number) && number >= 0 ? number : null;
+    }
+
     function normalizePatient(record) {
       const fields = record.fields || {};
 
@@ -2566,6 +2580,10 @@
           "Not Ready"
         ),
         billingReviewStatus: getFirstFieldValue(fields, "Billing Review Status", ""),
+        rewardCapDay: optionalNumber(fields["Reward Cap Per Day"]),
+        rewardCapWeek: optionalNumber(fields["Reward Cap Per Week"]),
+        rewardCapMonth: optionalNumber(fields["Reward Cap Per Month"]),
+        rewardLog: String(fields[REWARD_LOG_FIELD] || ""),
         raw: record
       };
     }
@@ -2584,7 +2602,9 @@
         device: String(getFirstFieldValue(fields, "Device / Source", "")).trim(),
         frequency: normalizeSingleSelect(fields["Expected Frequency"], ""),
         start: String(fields["Start Date"] || "").slice(0, 10),
-        end: String(fields["End Date"] || "").slice(0, 10)
+        end: String(fields["End Date"] || "").slice(0, 10),
+        rewardAmount: optionalNumber(fields["Reward Amount"]),
+        rewardReadingsPerDay: optionalNumber(fields["Max Rewarded Readings Per Day"])
       };
     }
 
@@ -3659,6 +3679,7 @@
         ${entryParts.flash}${summaryHtml}
         ${patientDetails}
         ${metricsSectionHtml(state.patientDetail)}
+        ${rewardSettingsHtml(state.patientDetail)}
         ${patientCommunicationHtml}
         ${entryParts.ledgerPicker}
         ${billingReadinessHtml}
@@ -3993,6 +4014,206 @@
       }
     }
 
+    /* ================================================================
+       REWARD SETTINGS
+       Clinic defaults apply to everyone. A patient can have their own day/week/month caps,
+       and each of their metrics its own reward amount and number of rewarded readings per day.
+       Any override needs a name and a reason and is appended to the patient's reward log.
+       The proxy enforces the limits and clamps everything to the ceilings.
+       ================================================================ */
+
+    function money(value) {
+      return `$${Number(value).toFixed(2)}`;
+    }
+
+    function rewardSettingsHtml(detail) {
+      const patient = state.selectedPatient;
+      if (!patient) return "";
+
+      const metrics = (detail.metrics || []).filter((metric) => !/ended/i.test(metric.status));
+      const recent = patient.rewardLog.split("\n").map((line) => line.trim()).filter(Boolean).slice(-5).reverse();
+
+      const capInput = (id, label, value, def, ceiling) => `
+        <div class="field">
+          <label for="${id}">${label}</label>
+          <input id="${id}" type="text" inputmode="decimal" maxlength="7" value="${value === null ? "" : escapeHtml(String(value))}" placeholder="Default ${money(def)}" />
+          <p class="small" style="margin:4px 0 0;">Clinic default ${money(def)} · highest allowed ${money(ceiling)}</p>
+        </div>`;
+
+      const metricRows = metrics.map((metric) => {
+        const enabled = REWARD_ENABLED_TYPES.includes(metric.type);
+        return `
+          <div class="wallet-row" data-reward-metric="${escapeHtml(metric.recordId)}" style="align-items:flex-end; gap:10px; flex-wrap:wrap;">
+            <div style="min-width:160px; flex:1;">
+              <div class="wallet-amount" style="font-size:1rem;">${escapeHtml(metric.type)}</div>
+              <div class="wallet-meta">${enabled ? "Reward-enabled" : "Not reward-enabled in this prototype"}</div>
+            </div>
+            <div class="field" style="margin:0; width:130px;">
+              <label for="rsAmount-${escapeHtml(metric.recordId)}">Reward amount</label>
+              <input id="rsAmount-${escapeHtml(metric.recordId)}" class="rs-amount" type="text" inputmode="decimal" maxlength="6" ${enabled ? "" : "disabled"} value="${metric.rewardAmount === null ? "" : escapeHtml(String(metric.rewardAmount))}" placeholder="Default ${money(REWARD_DEFAULTS.amount)}" />
+            </div>
+            <div class="field" style="margin:0; width:130px;">
+              <label for="rsPerDay-${escapeHtml(metric.recordId)}">Rewarded / day</label>
+              <input id="rsPerDay-${escapeHtml(metric.recordId)}" class="rs-perday" type="text" inputmode="numeric" maxlength="2" ${enabled ? "" : "disabled"} value="${metric.rewardReadingsPerDay === null ? "" : escapeHtml(String(metric.rewardReadingsPerDay))}" placeholder="Default ${REWARD_DEFAULTS.readingsPerDay}" />
+            </div>
+          </div>`;
+      }).join("");
+
+      return `
+        <section class="drawer-section" id="rewardSettingsSection">
+          <div class="drawer-section-head">
+            <div>
+              <h3>Reward settings</h3>
+              <p>Clinic defaults: ${money(REWARD_DEFAULTS.amount)} per reward, ${REWARD_DEFAULTS.readingsPerDay} rewarded reading per metric per day, and caps of ${money(REWARD_DEFAULTS.capDay)} a day, ${money(REWARD_DEFAULTS.capWeek)} a week and ${money(REWARD_DEFAULTS.capMonth)} a month. Leave a box empty to use the default. A reward is paid only when the goal is met and no limit would be exceeded. Every change needs your name and a reason and is logged.</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            ${capInput("rsCapDay", "Daily cap", patient.rewardCapDay, REWARD_DEFAULTS.capDay, REWARD_CEILINGS.capDay)}
+            ${capInput("rsCapWeek", "Weekly cap", patient.rewardCapWeek, REWARD_DEFAULTS.capWeek, REWARD_CEILINGS.capWeek)}
+            ${capInput("rsCapMonth", "Monthly cap", patient.rewardCapMonth, REWARD_DEFAULTS.capMonth, REWARD_CEILINGS.capMonth)}
+          </div>
+          ${detail.metrics === null
+            ? '<p class="small">The Monitored Metrics table could not be read, so only patient caps can be set.</p>'
+            : metricRows || '<p class="small">Per-metric amounts appear here once the patient has Monitored Metrics. Until then the clinic default amount applies.</p>'}
+          <div class="form-grid" style="margin-top:12px;">
+            <div class="field">
+              <label for="rsBy">Changed by <span class="required-star">*</span></label>
+              <input id="rsBy" type="text" maxlength="80" value="${escapeHtml(rememberedStaffUser())}" />
+            </div>
+            <div class="field full">
+              <label for="rsReason">Reason for change <span class="required-star">*</span></label>
+              <textarea id="rsReason" maxlength="500" placeholder="For example: higher weekly cap while the patient restarts daily monitoring"></textarea>
+            </div>
+          </div>
+          <div id="rsStatus" class="status-message" role="alert"></div>
+          <div class="button-row"><button id="rsSaveButton" class="button button-primary button-small" type="button">Save reward settings</button></div>
+          ${recent.length ? `<div class="small" style="margin-top:12px;"><strong>Recent changes</strong><br />${recent.map((line) => escapeHtml(line)).join("<br />")}</div>` : ""}
+        </section>`;
+    }
+
+    function wireRewardControls() {
+      document.getElementById("rsSaveButton")?.addEventListener("click", (event) => saveRewardSettings(event.currentTarget));
+    }
+
+    function parseMoneyInput(text, label, ceiling, problems) {
+      const value = String(text).trim();
+      if (value === "") return null;
+      if (!/^\d+(\.\d{1,2})?$/.test(value)) {
+        problems.push(`${label} must be a dollar amount such as 10 or 7.50.`);
+        return undefined;
+      }
+      const number = Number(value);
+      if (number > ceiling) {
+        problems.push(`${label} cannot be more than ${money(ceiling)}.`);
+        return undefined;
+      }
+      return number;
+    }
+
+    function parseCountInput(text, label, ceiling, problems) {
+      const value = String(text).trim();
+      if (value === "") return null;
+      if (!/^\d+$/.test(value)) {
+        problems.push(`${label} must be a whole number.`);
+        return undefined;
+      }
+      const number = Number(value);
+      if (number > ceiling) {
+        problems.push(`${label} cannot be more than ${ceiling}.`);
+        return undefined;
+      }
+      return number;
+    }
+
+    function showDefault(value, formatter = money) {
+      return value === null ? "default" : formatter(value);
+    }
+
+    async function saveRewardSettings(button) {
+      const status = document.getElementById("rsStatus");
+      const patient = state.selectedPatient;
+      const metrics = (state.patientDetail?.metrics || []).filter((metric) => !/ended/i.test(metric.status));
+      const problems = [];
+      const changes = [];
+
+      const caps = {
+        "Reward Cap Per Day": { label: "Daily cap", id: "rsCapDay", old: patient.rewardCapDay, ceiling: REWARD_CEILINGS.capDay, def: REWARD_DEFAULTS.capDay },
+        "Reward Cap Per Week": { label: "Weekly cap", id: "rsCapWeek", old: patient.rewardCapWeek, ceiling: REWARD_CEILINGS.capWeek, def: REWARD_DEFAULTS.capWeek },
+        "Reward Cap Per Month": { label: "Monthly cap", id: "rsCapMonth", old: patient.rewardCapMonth, ceiling: REWARD_CEILINGS.capMonth, def: REWARD_DEFAULTS.capMonth }
+      };
+
+      const patientFields = {};
+      const capValues = {};
+
+      for (const [field, cfg] of Object.entries(caps)) {
+        const value = parseMoneyInput(val(cfg.id), cfg.label, cfg.ceiling, problems);
+        if (value === undefined) continue;
+        capValues[field] = value === null ? cfg.def : value;
+        if (value !== cfg.old) {
+          patientFields[field] = value;
+          changes.push(`${cfg.label}: ${showDefault(cfg.old)} → ${showDefault(value)}`);
+        }
+      }
+
+      const metricUpdates = [];
+      let smallestAmount = Infinity;
+
+      for (const metric of metrics) {
+        if (!REWARD_ENABLED_TYPES.includes(metric.type)) continue;
+        const amount = parseMoneyInput(val(`rsAmount-${metric.recordId}`), `${metric.type} reward amount`, REWARD_CEILINGS.amount, problems);
+        const perDay = parseCountInput(val(`rsPerDay-${metric.recordId}`), `${metric.type} rewarded readings per day`, REWARD_CEILINGS.readingsPerDay, problems);
+        if (amount === undefined || perDay === undefined) continue;
+
+        const fields = {};
+        if (amount !== metric.rewardAmount) {
+          fields["Reward Amount"] = amount;
+          changes.push(`${metric.type} reward: ${showDefault(metric.rewardAmount)} → ${showDefault(amount)}`);
+        }
+        if (perDay !== metric.rewardReadingsPerDay) {
+          fields["Max Rewarded Readings Per Day"] = perDay;
+          changes.push(`${metric.type} rewarded readings per day: ${showDefault(metric.rewardReadingsPerDay, String)} → ${showDefault(perDay, String)}`);
+        }
+        if (Object.keys(fields).length) metricUpdates.push({ metric, fields });
+
+        const effectiveAmount = amount === null ? REWARD_DEFAULTS.amount : amount;
+        if ((perDay === null ? REWARD_DEFAULTS.readingsPerDay : perDay) > 0) smallestAmount = Math.min(smallestAmount, effectiveAmount);
+        if (effectiveAmount > 0 && capValues["Reward Cap Per Day"] !== undefined && effectiveAmount > capValues["Reward Cap Per Day"]) {
+          problems.push(`${metric.type} reward (${money(effectiveAmount)}) is larger than the daily cap (${money(capValues["Reward Cap Per Day"])}), so it could never be paid.`);
+        }
+      }
+
+      if (problems.length) return setStatus(status, problems[0], "error");
+      if (!changes.length) return setStatus(status, "No changes to save.", "info");
+
+      const by = val("rsBy").trim();
+      const reason = val("rsReason").trim();
+      if (!by) return setStatus(status, "Enter your name in Changed by.", "error");
+      if (!reason) return setStatus(status, "Enter the reason for the change.", "error");
+
+      rememberStaffUser(by);
+      setButtonLoading(button, true, "Saving…");
+
+      try {
+        await patchPatientRecord(patient.recordId, {
+          ...patientFields,
+          [REWARD_LOG_FIELD]: appendAudit(patient.rewardLog, auditLine(by, changes, reason))
+        });
+
+        for (const update of metricUpdates) {
+          await apiRequest(recordUrl(TABLES.metrics, update.metric.recordId), { method: "PATCH", body: JSON.stringify({ fields: update.fields }) });
+        }
+
+        await refreshDashboard();
+        const refreshed = state.allPatients.find((item) => item.recordId === patient.recordId);
+        if (refreshed) state.selectedPatient = refreshed;
+        await refreshPatientDetail(state.patientDetail?.activeLedger?.recordId || null, null);
+        setStatus(document.getElementById("rsStatus"), "Reward settings saved and logged.", "success");
+      } catch (error) {
+        setStatus(status, `The reward settings could not be saved. ${error.message || ""} If a field is reported as unknown, check that the reward fields exist in Airtable.`.trim(), "error");
+        setButtonLoading(button, false);
+      }
+    }
+
     function renderVitalTimelineItem(vital) {
       const rows = state.patientDetail?.metrics || [];
       const linked = rows.find((row) => vital.metricRecordIds.includes(row.recordId));
@@ -4064,6 +4285,7 @@
       wireEngineControls();
       wireReviewControls();
       wireMetricControls();
+      wireRewardControls();
 
       const editToggle = document.getElementById("toggleEditPatientButton");
       const editForm = document.getElementById("editPatientForm");
