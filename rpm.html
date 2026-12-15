@@ -964,6 +964,13 @@
       text-transform: uppercase;
     }
 
+    .wallet-limits {
+      margin-top: 6px;
+      color: rgba(255, 255, 255, 0.78);
+      font-size: 0.75rem;
+      line-height: 1.45;
+    }
+
     .wallet-total {
       font-size: 1.65rem;
       font-weight: 900;
@@ -1419,7 +1426,7 @@
         <div class="brand-mark">♥</div>
      <span>RPM Health Rewards <br>LabDataverse LLC</span><img src="icons/191.png" style="width: 35px; height: 35px;" alt="AI">
       </div>
-      <span class="prototype-badge">Patient Prototype v3</span>
+      <span class="prototype-badge">Patient Prototype v4</span>
     </header>
 
     <section
@@ -1744,6 +1751,7 @@
         <div>
           <div class="wallet-label">Total rewards earned</div>
           <div id="walletTotal" class="wallet-total">$0.00</div>
+          <div id="walletLimits" class="wallet-limits"></div>
         </div>
       </article>
 
@@ -1822,7 +1830,6 @@
     const PROXY_ROOT = "https://groq-proxy.krmechl.workers.dev";
     const PATIENT_API = `${PROXY_ROOT}/patient`;
 
-    const REWARD_AMOUNT = 5.00;
     const MAX_HISTORY_RECORDS = 20;
 
     /* The proxy evaluates each reading, records its source (Manual Entry or
@@ -1884,6 +1891,7 @@
       token: "",
       vitals: [],
       rewards: [],
+      rewardSummary: null,
       readingSource: "Patient-entered manual reading",
       simulatedDevice: {
         connected: false,
@@ -1952,6 +1960,7 @@
 
       submissionResult: document.getElementById("submissionResult"),
       walletTotal: document.getElementById("walletTotal"),
+      walletLimits: document.getElementById("walletLimits"),
       walletHistory: document.getElementById("walletHistory"),
       vitalsHistory: document.getElementById("vitalsHistory"),
       refreshButton: document.getElementById("refreshButton"),
@@ -2721,6 +2730,24 @@
       elements.vitalsHistory.innerHTML = `<div class="history-list">${rows}</div>`;
     }
 
+    function renderWalletLimits(summary) {
+      if (!elements.walletLimits) return;
+
+      if (!summary) {
+        elements.walletLimits.textContent = "";
+        return;
+      }
+
+      const line = (label, earned, cap) =>
+        `${label} ${formatCurrency(earned)} of ${formatCurrency(cap)}`;
+
+      elements.walletLimits.textContent = [
+        line("Today", summary.earnedDay, summary.capDay),
+        line("This week", summary.earnedWeek, summary.capWeek),
+        line("This month", summary.earnedMonth, summary.capMonth)
+      ].join(" · ");
+    }
+
     function renderRewards(records) {
       const total = records.reduce((sum, record) => {
         const amount = Number(record.fields?.Amount) || 0;
@@ -2786,10 +2813,12 @@
         '<div class="empty-state"><span class="loading"><span class="spinner"></span>Loading rewards activity…</span></div>';
 
       try {
-        const { vitals, rewards } = await patientApi("/history");
+        const { vitals, rewards, rewardSummary } = await patientApi("/history");
 
         state.vitals = vitals || [];
         state.rewards = rewards || [];
+        state.rewardSummary = rewardSummary || null;
+        renderWalletLimits(state.rewardSummary);
 
         renderVitals(state.vitals);
         renderRewards(state.rewards);
@@ -2838,9 +2867,9 @@
           `Your submitted ${metric} of ${submitted} meets your current target of ${target}.`;
 
         rewardLine =
-          `<div class="reward-line">★ ${formatCurrency(
-            REWARD_AMOUNT
-          )} reward added to your wallet</div>`;
+          `<div class="reward-line">★ Reward earned: ${formatCurrency(
+            messages.rewardAmount
+          )} added to your wallet</div>`;
       } else if (evaluation.achieved) {
         cardClass = "success";
         icon = "✓";
@@ -2849,8 +2878,15 @@
         body =
           `Your submitted ${metric} of ${submitted} meets your current target of ${target}. Your measurement has been logged for your care team.`;
 
+        const limitText = {
+          perDay: "You already earned today’s reward for this measurement",
+          day: "Today’s reward limit has been reached",
+          week: "This week’s reward limit has been reached",
+          month: "This month’s reward limit has been reached"
+        }[messages.limitReason];
+
         rewardLine = messages.rewardLimited
-          ? '<div class="no-reward-line">ⓘ You already earned today’s reward for this measurement</div>'
+          ? `<div class="no-reward-line">ⓘ ${escapeHtml(limitText || "No reward was added this time")}</div>`
           : '<div class="no-reward-line">ⓘ Rewards are not currently offered for this metric</div>';
       } else {
         body =
@@ -2921,6 +2957,7 @@
         state.token = session.token;
         state.vitals = session.vitals || [];
         state.rewards = session.rewards || [];
+        state.rewardSummary = session.rewardSummary || null;
         state.patient = patient;
         state.readingSource = "Patient-entered manual reading";
 
@@ -2952,6 +2989,7 @@
 
         renderVitals(state.vitals);
         renderRewards(state.rewards);
+        renderWalletLimits(state.rewardSummary);
         renderMetricPicker();
       } catch (error) {
         setStatus(
@@ -3033,7 +3071,9 @@
           },
           {
             rewardEligible: result.rewardEligible,
-            rewardLimited: result.rewardLimited
+            rewardLimited: result.rewardLimited,
+            rewardAmount: result.rewardAmount,
+            limitReason: result.rewardLimitReason
           },
           source
         );
@@ -3106,6 +3146,8 @@
       elements.submissionResult.innerHTML = "";
 
       elements.walletTotal.textContent = "$0.00";
+      state.rewardSummary = null;
+      renderWalletLimits(null);
 
       elements.walletHistory.innerHTML =
         '<div class="empty-state">Sign in to view rewards activity.</div>';
