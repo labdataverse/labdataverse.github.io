@@ -1607,7 +1607,7 @@
       </div>
 
       <div class="topbar-actions">
-        <span class="prototype-badge">Provider Prototype v10</span>
+        <span class="prototype-badge">Provider Prototype v11</span>
       </div>
     </header>
 
@@ -2927,27 +2927,85 @@
       return match ? Number(match[0]) : null;
     }
 
-    function syntheticLongitudinalAnalysis(patient, vitals, ledger) {
-      const recent = vitals.slice(0, 30);
-      const values = recent.map((entry) => parseNumericVital(entry.submittedValue)).filter(Number.isFinite);
-      const midpoint = Math.max(1, Math.floor(values.length / 2));
-      const current = values.slice(0, midpoint);
-      const prior = values.slice(midpoint);
-      const mean = (items) => items.length ? items.reduce((sum, value) => sum + value, 0) / items.length : null;
-      const currentMean = mean(current);
-      const priorMean = mean(prior);
-      let trend = "insufficient data for a reliable comparison";
-      if (currentMean !== null && priorMean !== null) {
-        const delta = currentMean - priorMean;
-        trend = Math.abs(delta) < 0.5 ? "broadly stable" : delta < 0 ? "improving in the recent window" : "higher in the recent window";
+    /* Reading values: blood pressure is "systolic/diastolic"; everything else is one number. */
+    function readingParts(metricType, text) {
+      const raw = String(text || "");
+
+      if (metricType === "Blood Pressure") {
+        const match = raw.match(/(\d{2,3})\s*\/\s*(\d{2,3})/);
+        return match ? [Number(match[1]), Number(match[2])] : null;
       }
-      const sourceLine = ledger ? `${ledger.deviceDays} qualifying device-data day(s) and ${ledger.manualEntryDays} manual-entry day(s) are recorded in the selected billing period.` : "No linked billing-period ledger is available yet.";
+
+      const number = parseNumericVital(raw);
+      return Number.isFinite(number) ? [number] : null;
+    }
+
+    function formatReadingParts(metricType, parts) {
+      if (!parts) return "n/a";
+      if (metricType === "Blood Pressure") return `${Math.round(parts[0])}/${Math.round(parts[1])}`;
+      return Number(parts[0].toFixed(1)).toString();
+    }
+
+    function summarizeMetricReadings(metricType, target, entries) {
+      // entries are newest first
+      const parsed = entries.map((entry) => ({ entry, parts: readingParts(metricType, entry.submittedValue) })).filter((item) => item.parts);
+      const half = Math.max(1, Math.floor(parsed.length / 2));
+      const recent = parsed.slice(0, half);
+      const earlier = parsed.slice(half);
+      const mean = (items, index) => items.length ? items.reduce((sum, item) => sum + item.parts[index], 0) / items.length : null;
+      const avgParts = (items) => items.length ? items[0].parts.map((_, index) => mean(items, index)) : null;
+
+      let trend = "not enough readings to compare";
+      if (recent.length && earlier.length) {
+        const nowMean = mean(recent, 0);
+        const priorMean = mean(earlier, 0);
+        const delta = nowMean - priorMean;
+        // Targets in this prototype are "at or below", so lower is read as improving.
+        trend = Math.abs(delta) < Math.max(0.5, Math.abs(priorMean) * 0.01) ? "broadly stable" : delta < 0 ? "improving in the recent window" : "higher in the recent window";
+      }
+
+      const met = entries.filter((entry) => /(^|\s)achieved/i.test(String(entry.evaluationStatus || "").replace(/not\s+achieved/i, ""))).length;
+      const manual = entries.filter((entry) => /manual/i.test(entry.dataSource || "")).length;
+      const device = entries.filter((entry) => /device/i.test(entry.dataSource || "")).length;
+      const sources = [manual ? `${manual} manual` : "", device ? `${device} device` : "", entries.length - manual - device ? `${entries.length - manual - device} source not recorded` : ""].filter(Boolean).join(", ");
+
+      return [
+        `${metricType}${target ? ` (goal ${formatMetric(metricType, target)})` : ""}: ${entries.length} reading(s).`,
+        parsed.length ? `  Latest ${formatReadingParts(metricType, parsed[0].parts)}; recent average ${formatReadingParts(metricType, avgParts(recent))}${earlier.length ? ` against ${formatReadingParts(metricType, avgParts(earlier))} earlier — ${trend}` : ` — ${trend}`}.` : "  The values cannot be summarized numerically.",
+        `  Goal met on ${met} of ${entries.length} reading(s)${sources ? `; sources: ${sources}` : ""}.`
+      ].join("\n");
+    }
+
+    function syntheticLongitudinalAnalysis(patient, vitals, ledger, metrics = []) {
+      const recent = vitals.slice(0, 90);
+      const tracked = (metrics || []).filter((metric) => !/ended/i.test(metric.status));
+
+      // Readings are grouped by their own metric. Older readings with no metric tag belong to the
+      // patient's primary metric, which is what the app asked for before multi-metric support.
+      const primaryType = patient.metric || tracked.find((metric) => metric.primary)?.type || tracked[0]?.type || "";
+      const groups = new Map();
+      for (const metric of tracked) groups.set(metric.type, { target: metric.target, entries: [] });
+      if (primaryType && !groups.has(primaryType)) groups.set(primaryType, { target: patient.target, entries: [] });
+
+      for (const entry of recent) {
+        const type = entry.metricType || primaryType || "Metric not recorded";
+        if (!groups.has(type)) groups.set(type, { target: "", entries: [] });
+        groups.get(type).entries.push(entry);
+      }
+
+      const blocks = [...groups.entries()].map(([type, group]) =>
+        group.entries.length ? summarizeMetricReadings(type, group.target, group.entries) : `${type}${group.target ? ` (goal ${formatMetric(type, group.target)})` : ""}: no readings recorded yet.`
+      );
+
+      const sourceLine = ledger ? `${ledger.deviceDays} qualifying device-data day(s) and ${ledger.manualEntryDays} manual-entry day(s) are recorded in the selected billing period. Billing counts these per patient, across all metrics.` : "No linked billing-period ledger is available yet.";
       const quality = ledger?.dataQualityFlags ? `Data-quality items for staff review: ${ledger.dataQualityFlags}.` : "No rules-based data-quality flags are recorded in the ledger.";
+
       return [
         "SYNTHETIC DEMO ANALYSIS — generated locally from prototype records; not real AI, clinical advice, or a billing determination.",
         "",
-        `${patient.name}: ${recent.length} recent vital record(s) are available for ${patient.metric || "the assigned metric"}.`,
-        values.length ? `The numeric reading summary is ${currentMean !== null ? currentMean.toFixed(1) : "not available"}; the recent pattern is ${trend}.` : "The available values cannot be summarized numerically for this metric.",
+        `${patient.name}: ${recent.length} recent vital record(s) across ${groups.size} monitored metric(s).`,
+        "",
+        ...blocks.flatMap((block) => [block, ""]),
         sourceLine,
         quality,
         "",
@@ -4320,7 +4378,8 @@
         const analysis = syntheticLongitudinalAnalysis(
           state.patientDetail.patient,
           state.patientDetail.vitals,
-          state.patientDetail.activeLedger
+          state.patientDetail.activeLedger,
+          state.patientDetail.metrics || []
         );
         output.textContent = analysis;
         if (state.patientDetail.activeLedger) {
